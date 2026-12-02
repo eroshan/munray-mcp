@@ -176,6 +176,23 @@ fn guarded_tool_requires_elicitation_before_execution_and_honors_the_decision() 
         )
         .unwrap();
     stdin.flush().unwrap();
+    for index in 0..64 {
+        let response = exchange(
+            &mut stdin,
+            &mut stdout,
+            json!({
+                "jsonrpc":"2.0", "id":100 + index, "method":"tools/call",
+                "params":{"name":"runLuaScript","arguments":{
+                    "code":"_G.retained_value = 41; return true",
+                    "session_id":format!("retained-{index}")
+                }}
+            }),
+        );
+        let payload: Value =
+            serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(payload["result"], true);
+    }
     stdin
         .write_all(
             line(json!({
@@ -221,6 +238,44 @@ fn guarded_tool_requires_elicitation_before_execution_and_honors_the_decision() 
     let payload: Value =
         serde_json::from_str(rejected["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(payload["error"]["code"], "REJECTED_BY_GUARD");
+
+    let prompt = exchange(
+        &mut stdin,
+        &mut stdout,
+        json!({
+            "jsonrpc":"2.0", "id":201, "method":"tools/call",
+            "params":{"name":"runGuardedLuaScript","arguments":{
+                "code":"_G.guarded_test_value = 99", "session_id":"elicitation-test"
+            }}
+        }),
+    );
+    assert_eq!(prompt["method"], "elicitation/create");
+    let cancelled_prompt = exchange(
+        &mut stdin,
+        &mut stdout,
+        json!({
+            "jsonrpc":"2.0", "method":"notifications/cancelled", "params":{"requestId":201}
+        }),
+    );
+    assert_eq!(cancelled_prompt["method"], "notifications/cancelled");
+    assert_eq!(cancelled_prompt["params"]["requestId"], prompt["id"]);
+    let oldest = exchange(
+        &mut stdin,
+        &mut stdout,
+        json!({
+            "jsonrpc":"2.0", "id":200, "method":"tools/call",
+            "params":{"name":"runLuaScript","arguments":{
+                "code":"return _G.retained_value",
+                "session_id":"retained-0"
+            }}
+        }),
+    );
+    let payload: Value =
+        serde_json::from_str(oldest["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        payload["result"], 41,
+        "a rejected call must not evict a session"
+    );
 
     let read = exchange(
         &mut stdin,
@@ -461,6 +516,120 @@ fn mcp_preserves_printed_output_when_lua_fails() {
         .success()
         .stdout(predicates::str::contains("before failure"))
         .stdout(predicates::str::contains("boom"));
+}
+
+#[test]
+fn cancelled_replacement_preserves_the_old_session() {
+    let temp = tempfile::tempdir().unwrap();
+    let services = temp.path().join("services");
+    let source = services.join("fixture/src");
+    fs::create_dir_all(&source).unwrap();
+    let init = source.join("init.lua");
+    fs::write(&init, "fixture = {}").unwrap();
+    let mut child = ProcessCommand::new(cargo_bin(env!("CARGO_PKG_NAME")))
+        .arg("--svc-dir")
+        .arg(&services)
+        .arg("--store-path")
+        .arg(temp.path().join("store.db"))
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    exchange(
+        &mut stdin,
+        &mut stdout,
+        json!({
+            "jsonrpc":"2.0","id":1,"method":"initialize",
+            "params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}
+        }),
+    );
+    let call = |id, session_id: &str, code: &str| {
+        json!({
+            "jsonrpc":"2.0", "id":id, "method":"tools/call",
+            "params":{"name":"runLuaScript","arguments":{"session_id":session_id,"code":code}}
+        })
+    };
+    let payload = |response: Value| -> Value {
+        serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+    for index in 0..64 {
+        let response = exchange(
+            &mut stdin,
+            &mut stdout,
+            call(
+                100 + index,
+                &format!("live-{index}"),
+                "answer = 42; return true",
+            ),
+        );
+        assert_eq!(payload(response)["result"], true);
+    }
+
+    let ready = temp.path().join("build-ready");
+    let release = temp.path().join("release-build");
+    let ready_lua = serde_json::to_string(&ready.to_string_lossy()).unwrap();
+    let release_lua = serde_json::to_string(&release.to_string_lossy()).unwrap();
+    fs::write(
+        &init,
+        format!(
+            r#"
+        assert(io.open({ready_lua}, 'w')):close()
+        local deadline = os.time() + 8
+        repeat
+            local gate = io.open({release_lua}, 'r')
+            if gate then gate:close(); break end
+        until os.time() >= deadline
+        fixture = {{}}
+    "#
+        ),
+    )
+    .unwrap();
+    stdin
+        .write_all(line(call(2, "replacement", "return 'unexpected execution'")).as_bytes())
+        .unwrap();
+    stdin.flush().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !ready.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "replacement build did not reach the gate"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    stdin
+        .write_all(
+            line(json!({
+                "jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2}
+            }))
+            .as_bytes(),
+        )
+        .unwrap();
+    // The following response confirms that the server processed the cancellation.
+    let reply = exchange(
+        &mut stdin,
+        &mut stdout,
+        json!({"jsonrpc":"2.0","id":5,"method":"ping"}),
+    );
+    assert_eq!(reply["id"], 5);
+    assert_eq!(reply["result"], json!({}));
+
+    // A follow-up for the same ID waits for the cancelled build's FIFO permit.
+    // It must run a fresh build and fail without evicting any existing session.
+    fs::write(&init, "error('test: reject subsequent builds')").unwrap();
+    fs::write(release, "").unwrap();
+    let retry = exchange(
+        &mut stdin,
+        &mut stdout,
+        call(3, "replacement", "return false"),
+    );
+    assert_eq!(retry["result"]["isError"], true, "{retry}");
+    let retained = exchange(&mut stdin, &mut stdout, call(4, "live-0", "return answer"));
+    assert_eq!(payload(retained)["result"], 42);
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
 }
 
 #[test]

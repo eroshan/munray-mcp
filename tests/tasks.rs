@@ -111,6 +111,12 @@ fn async_cli_preserves_timeout_error_code() {
         )
         .unwrap();
     assert_eq!(execution.result, "TIMEOUT");
+    let invalid = runtime.execute(
+        "local id, err = sys.cli.start_text('sh', {'-c', 'exit 1'}, {timeout=1e100}); return {id == nil, err.code}",
+        ExecutionMode::ReadOnly,
+        "<test>",
+    ).unwrap();
+    assert_eq!(invalid.result, serde_json::json!([true, "VALIDATION"]));
 }
 
 #[test]

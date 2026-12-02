@@ -28,7 +28,6 @@ mcp-client = [
     "rmcp/transport-streamable-http-client-reqwest",
     "tokio/net",
     "tokio/process",
-    "tokio/time",
 ]
 
 [dependencies]
@@ -56,7 +55,8 @@ thiserror = "2.0"
 uuid = { version = "1.12", features = ["v4", "serde"] }
 walkdir = "2.5"
 zip = { version = "9.9", default-features = false, features = ["deflate"] }
-tokio = { version = "1.49", features = ["macros", "rt-multi-thread", "io-std"] }
+tokio = { version = "1.49", features = ["macros", "rt-multi-thread", "io-std", "sync", "time"] }
+tokio-util = "0.7"
 interprocess = "2.4.3"
 
 [dev-dependencies]

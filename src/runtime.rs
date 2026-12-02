@@ -86,6 +86,7 @@ pub struct LuaRuntime {
 
 impl Drop for LuaRuntime {
     fn drop(&mut self) {
+        self.tasks.cancel_all();
         // Command secret entries hold only weak runtime state; pruning here
         // gives session eviction deterministic registry cleanup.
         self.secret_lifetime
@@ -933,10 +934,8 @@ impl LuaRuntime {
         Ok(())
     }
 
-    /// Cancel all runtime-local background work. Session eviction uses this before
-    /// dropping the VM so subprocess and transport tasks observe shutdown.
-    pub(crate) fn cancel_tasks(&self) {
-        self.tasks.cancel_all();
+    pub(crate) fn task_manager(&self) -> &crate::tasks::Manager {
+        &self.tasks
     }
 
     fn flush_metrics(&self) -> Result<()> {

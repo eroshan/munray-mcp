@@ -139,7 +139,7 @@ The CLI handles `svc` subcommands before requiring a persistent store path for o
 | Runtime/application | SQLite connection | Each runtime owns its mutex-protected SQLite connection. WAL coordinates concurrent runtimes and processes; dropping the runtime closes its connection. |
 | Process-global (bounded compatibility lookup) | command-secret registry | Holds at most 1,024 active command-secret definitions and prunes weak references when a runtime is dropped. |
 | `McpServer` | session map, service/store paths, TTL, optional logger | Shared across cloned server handlers. |
-| `Session` | one mutex-protected `LuaRuntime`, per-session FIFO queue, last-used time | At most 64 retained MCP sessions; idle entries are lazily evicted and eviction cancels runtime tasks. |
+| `Session` | one mutex-protected `LuaRuntime`, per-session FIFO queue, last-used time | At most 64 session slots and one staged replacement. Eviction records the ID and reason in the server's session registry. |
 | `LuaRuntime` | Lua VM, output, mode, immutable function registry, Rust raw-authorization state, optional session environment, CLI allowlist, VFS, blobs, ingest | One per CLI invocation, service test, or MCP session. |
 | Runtime closures | task manager | Shared by raw task/transport functions in one runtime. |
 | Runtime | VFS `TempDir` and exposure bundles | Removed when their final owning references are dropped. |
@@ -207,15 +207,19 @@ Both accept:
 
 ### 8.2 Session creation and reuse
 
-On the first call for a session ID, the server records a building entry under the session-map lock, then constructs the runtime and loads service packs in `spawn_blocking` after releasing that lock. Concurrent callers wait on that entry's completion rather than duplicate construction. A missing `session_id` causes the server to generate a UUID, retain that session, and return the UUID in the tool payload; the caller can reuse the returned ID later.
+The server reserves FIFO order for a session ID under the session registry lock. The request at the head of the queue obtains capacity, then constructs the runtime and loads service packs in `spawn_blocking` outside the registry lock. For a guarded call, admission follows approval. A missing `session_id` causes the server to generate a UUID, which is returned in the tool payload for reuse.
 
 The runtime stores the MCP process ID in `__runtime.server_id`, which `ctx_init()` exposes for ingest workflows.
 
-Sessions expire after 30 minutes of inactivity, but cleanup is **lazy**: expiration is checked only while admitting an execution. There is no periodic cleanup loop and no explicit session-close API. An in-flight `Arc` reference prevents eviction. Admission is capped at 64 retained sessions, including generated IDs for calls that omit `session_id`.
+Sessions become eligible to expire after 30 minutes of inactivity. The server checks expiration when handling a session request. At the limit of 64 runtime slots, Munray can prepare one replacement outside the active registry. It evicts the least recently used eligible session when the replacement is ready to publish. A session is eligible once its runtime is ready, it has no queued or executing calls, and all its background tasks have finished with their results retrieved or expired. Requests waiting for capacity account for the next known expiration of idle sessions or result protection. The wait uses the request's `timeout_ms` and returns `SESSION_BUSY` on timeout. Lua execution has its own budget of the same duration.
+
+The server records each retired session ID and its removal reason in memory. Calls supplying a retired ID return `SESSION_CLOSED` before execution. The error context contains `idle_timeout` or `capacity_limit` as the reason. Omit `session_id` to start a new session.
 
 ### 8.3 Same-session ordering
 
 Independent sessions execute concurrently. Same-session calls reserve a monotonic sequence in a session-local FIFO queue when admitted. The reservation is RAII-managed: a rejected guarded call, failed build, or dropped request marks its sequence cancelled and advances the queue head, so it cannot strand later work. Request IDs are not used for scheduling and there is no process-global arrival registry or timing heuristic.
+
+An MCP `notifications/cancelled` signal stops a request waiting for approval, FIFO order, or capacity. Munray also checks cancellation before publishing a new session and immediately before Lua execution. A build already running can finish in the background and releases its reservation when the unpublished runtime is dropped. The MCP transport discards the response to a client-cancelled request.
 
 ### 8.4 Guarded elicitation
 
@@ -406,7 +410,7 @@ Current behavior:
 - completed records are retained for five minutes; and
 - task results are limited to 10 MiB before retention.
 
-Session eviction explicitly cancels all runtime tasks. Subprocesses run in their own process group on Unix, so timeout/cancellation terminates descendants as well as the immediate child.
+Running tasks and uncollected terminal results protect a session from eviction. A panic in a background job records a `TASK_FAILED` result. Calling `async_task.result` or `async_task.wait` and obtaining the terminal outcome releases that result's protection. Status checks leave protection in place. The result remains readable for its retention period while the session is active. Runtime teardown cancels outstanding tasks. Subprocesses run in their own process group on Unix, so timeout or cancellation also terminates descendants.
 
 ### 11.5 Secrets and auth
 
@@ -487,7 +491,7 @@ Expected raw/public failures generally use `(nil, err)` with `code`, `message`, 
 
 Iterator transport failures are thrown from the raw iterator. Helper consumers catch them and coerce them to a public `ITERATION_FAILED` shape.
 
-Uncaught Lua/embedding errors are normalized at the MCP boundary into `EXECUTION_FAILED` envelopes with `code`, `message`, `recoverable`, and `context`. Pre-execution and logging failures use MCP tool errors consistently.
+Uncaught Lua/embedding errors use `EXECUTION_FAILED` envelopes with `code`, `message`, `recoverable`, and `context`. Session admission and guarded confirmation errors also use the tool response envelope. Invalid tool arguments, runtime construction failures, and logging failures use MCP tool errors.
 
 ## 14. Current limits and verification
 
