@@ -1,12 +1,13 @@
 use std::{
     collections::HashMap,
+    panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
         mpsc::{SyncSender, TrySendError, sync_channel},
     },
     thread,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use mlua::{Lua, LuaSerdeExt, Table, Value};
@@ -30,9 +31,19 @@ pub(crate) struct Manager {
 
 struct Task {
     state: TaskState,
+    result_read: bool,
     started_at_ms: u128,
     finished_at_ms: Option<u128>,
+    result_expires_at: Option<Instant>,
     cancellation: Arc<AtomicBool>,
+}
+
+impl Task {
+    fn finish(&mut self, state: TaskState) {
+        self.state = state;
+        self.finished_at_ms = Some(now_ms());
+        self.result_expires_at = Some(Instant::now() + RETENTION);
+    }
 }
 
 enum TaskState {
@@ -113,8 +124,10 @@ impl Manager {
                 id.clone(),
                 Task {
                     state: TaskState::Running,
+                    result_read: false,
                     started_at_ms: now_ms(),
                     finished_at_ms: None,
+                    result_expires_at: None,
                     cancellation: Arc::clone(&cancellation),
                 },
             );
@@ -125,32 +138,37 @@ impl Manager {
         // still runs on the caller's thread, then restore it in the worker.
         let deadline = crate::deadline::snapshot();
         let job: Job = Box::new(move || {
-            let _deadline = crate::deadline::enter_snapshot(deadline);
-            let result = function(Arc::clone(&cancellation));
-            let mut tasks = tasks.lock();
-            let Some(task) = tasks.get_mut(&task_id) else {
-                return;
-            };
-            if matches!(task.state, TaskState::Cancelled) {
-                return;
+            let state = catch_unwind(AssertUnwindSafe(|| {
+                let _deadline = crate::deadline::enter_snapshot(deadline);
+                match function(Arc::clone(&cancellation)) {
+                    Ok(value) => match serde_json::to_vec(&value) {
+                        Ok(encoded) if encoded.len() <= RESULT_LIMIT => TaskState::Completed(value),
+                        Ok(_) => TaskState::Failed(TaskFailure::new(
+                            "RESULT_TOO_LARGE",
+                            "task result exceeded 10485760 bytes",
+                            false,
+                        )),
+                        Err(error) => TaskState::Failed(TaskFailure::new(
+                            "RESULT_SERIALIZATION_FAILED",
+                            error.to_string(),
+                            false,
+                        )),
+                    },
+                    Err(error) => TaskState::Failed(error),
+                }
+            }))
+            .unwrap_or_else(|_| {
+                TaskState::Failed(TaskFailure::new(
+                    "TASK_FAILED",
+                    "background task panicked",
+                    false,
+                ))
+            });
+            if let Some(task) = tasks.lock().get_mut(&task_id)
+                && matches!(task.state, TaskState::Running)
+            {
+                task.finish(state);
             }
-            task.finished_at_ms = Some(now_ms());
-            task.state = match result {
-                Ok(value) => match serde_json::to_vec(&value) {
-                    Ok(encoded) if encoded.len() <= RESULT_LIMIT => TaskState::Completed(value),
-                    Ok(_) => TaskState::Failed(TaskFailure::new(
-                        "RESULT_TOO_LARGE",
-                        "task result exceeded 10485760 bytes",
-                        false,
-                    )),
-                    Err(error) => TaskState::Failed(TaskFailure::new(
-                        "RESULT_SERIALIZATION_FAILED",
-                        error.to_string(),
-                        false,
-                    )),
-                },
-                Err(error) => TaskState::Failed(error),
-            };
         });
         match executor().try_send(job) {
             Ok(()) => Ok(id),
@@ -166,9 +184,38 @@ impl Manager {
         for task in tasks.values_mut() {
             if matches!(task.state, TaskState::Running) {
                 task.cancellation.store(true, Ordering::Release);
-                task.state = TaskState::Cancelled;
-                task.finished_at_ms = Some(now_ms());
+                task.finish(TaskState::Cancelled);
             }
+        }
+    }
+
+    pub(crate) fn session_protected_until(&self, now: Instant) -> Option<Instant> {
+        self.tasks
+            .lock()
+            .values()
+            .filter_map(|task| {
+                if matches!(task.state, TaskState::Running) {
+                    // An unread result from a running task cannot expire sooner;
+                    // collecting a result releases an MCP permit and wakes waiters.
+                    Some(now + RETENTION)
+                } else {
+                    task.result_expires_at
+                        .filter(|&expiry| !task.result_read && expiry > now)
+                }
+            })
+            .max()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_result_expiry_for_test(&self, id: &str, expiry: Instant) -> bool {
+        let mut tasks = self.tasks.lock();
+        if let Some(task) = tasks.get_mut(id)
+            && task.result_expires_at.is_some()
+        {
+            task.result_expires_at = Some(expiry);
+            true
+        } else {
+            false
         }
     }
 }
@@ -199,11 +246,19 @@ pub(crate) fn register(
                         .sequence_values::<Value>()
                         .map(|value| value.and_then(|value| value.to_string()))
                         .collect::<mlua::Result<Vec<_>>>()?;
-                    let timeout = opts
+                    let timeout_seconds = opts
                         .as_ref()
                         .and_then(|opts| opts.get::<f64>("timeout").ok())
                         .filter(|timeout| timeout.is_finite() && *timeout > 0.0)
                         .unwrap_or(60.0);
+                    let Ok(timeout) = Duration::try_from_secs_f64(timeout_seconds) else {
+                        return lua_error(
+                            lua,
+                            "VALIDATION",
+                            "CLI timeout is out of range".into(),
+                            false,
+                        );
+                    };
                     let cwd = opts.and_then(|opts| opts.get::<String>("cwd").ok());
                     match manager.start(move |cancellation| {
                         run_command(
@@ -279,8 +334,7 @@ pub(crate) fn register(
             };
             if matches!(task.state, TaskState::Running) {
                 task.cancellation.store(true, Ordering::Release);
-                task.state = TaskState::Cancelled;
-                task.finished_at_ms = Some(now_ms());
+                task.finish(TaskState::Cancelled);
                 Ok((Value::Boolean(true), Value::Nil))
             } else {
                 Ok((Value::Boolean(false), Value::Nil))
@@ -315,24 +369,28 @@ pub(crate) fn register(
 fn task_result(lua: &Lua, manager: &Manager, id: &str) -> mlua::Result<(Value, Value)> {
     let mut tasks = manager.tasks.lock();
     prune_completed(&mut tasks);
-    let Some(task) = tasks.get(id) else {
+    let Some(task) = tasks.get_mut(id) else {
         return lua_error(lua, "NOT_FOUND", "unknown task".into(), false);
     };
-    match &task.state {
-        TaskState::Running => lua_error(lua, "NOT_READY", "task still running".into(), true),
+    let result = match &task.state {
+        TaskState::Running => {
+            return lua_error(lua, "NOT_READY", "task still running".into(), true);
+        }
         TaskState::Completed(value) => Ok((lua.to_value(value)?, Value::Nil)),
         TaskState::Failed(error) => {
             lua_error(lua, &error.code, error.message.clone(), error.recoverable)
         }
         TaskState::Cancelled => lua_error(lua, "CANCELLED", "task cancelled".into(), false),
-    }
+    }?;
+    task.result_read = true;
+    Ok(result)
 }
 
 fn run_command(
     tool: &str,
     args: &[String],
     cwd: Option<&str>,
-    timeout_seconds: f64,
+    timeout: Duration,
     parse_json: bool,
     cancellation: &AtomicBool,
 ) -> Result<JsonValue, TaskFailure> {
@@ -341,8 +399,7 @@ fn run_command(
     if let Some(cwd) = cwd {
         command.current_dir(cwd);
     }
-    let requested = Duration::from_secs_f64(timeout_seconds);
-    let Some(timeout) = crate::deadline::effective(requested) else {
+    let Some(timeout) = crate::deadline::effective(timeout) else {
         return Err(TaskFailure::new(
             "TIMEOUT",
             "execution deadline exceeded",
@@ -359,7 +416,7 @@ fn run_command(
     if output.timed_out {
         return Err(TaskFailure::new(
             "TIMEOUT",
-            format!("CLI command timed out after {timeout_seconds}s"),
+            format!("CLI command timed out after {}s", timeout.as_secs_f64()),
             true,
         ));
     }
@@ -390,13 +447,10 @@ fn run_command(
 }
 
 fn prune_completed(tasks: &mut HashMap<String, Task>) {
-    let now = now_ms();
-    let retention_ms = RETENTION.as_millis();
+    let now = Instant::now();
     tasks.retain(|_, task| {
         matches!(task.state, TaskState::Running)
-            || task
-                .finished_at_ms
-                .is_some_and(|finished| now.saturating_sub(finished) <= retention_ms)
+            || task.result_expires_at.is_some_and(|expiry| expiry > now)
     });
 }
 
@@ -413,4 +467,25 @@ fn now_ms() -> u128 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::{ExecutionMode, LuaRuntime};
+
+    #[test]
+    fn panicking_job_reports_failure_and_releases_protection_when_read() {
+        let runtime = LuaRuntime::new(None).unwrap();
+        let manager = runtime.task_manager();
+        let id = manager.start(|_| panic!("test worker panic")).unwrap();
+        assert!(manager.session_protected_until(Instant::now()).is_some());
+        let result = runtime.execute(
+            &format!("local _, err = async_task.wait('{id}', 2000); return {{err.code, async_task.status('{id}').state}}"),
+            ExecutionMode::ReadOnly,
+            "<test>",
+        ).unwrap().result;
+        assert_eq!(result, json!(["TASK_FAILED", "failed"]));
+        assert!(manager.session_protected_until(Instant::now()).is_none());
+    }
 }

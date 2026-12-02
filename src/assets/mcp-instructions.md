@@ -7,6 +7,7 @@
 
 ## Sessions
 - Reuse the same `session_id` for dependent or stateful workflows.
+- On `SESSION_CLOSED`, omit `session_id` to start a fresh session and rebuild any needed state.
 
 ## Parallel requests
 - Run unrelated read-only requests in parallel only when each returns a small, limited result.
