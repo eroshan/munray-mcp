@@ -62,6 +62,14 @@ pack's globals.
 Generated functions accept an argument table and return `(result, err)`
 using `core.result`. On success `result.content` contains MCP content
 items and `result.structuredContent` contains any structured output.
+In `src/init.lua`, use `wrappers` keyed by original MCP tool name to customize
+enabled tools. The optional `call(default_call, ...)` receives the standard
+call and the public Lua arguments. The optional `schema(tool)` edits the
+generated descriptor in place. Keep its `name`. If the callback sets
+`tool.guarded`, that value takes precedence over `config.lua`. Update
+`signature` and `params` when the public arguments change. Register custom
+functions and their descriptors after the catalog loop. Catalog refresh
+preserves `src/init.lua`.
 The descriptor's `input_schema` and optional `output_schema` expose the
 advertised JSON schemas through `schema(name)`. OAuth credentials remain in
 Munray's credential directory. The trusted Lua entrypoint calls

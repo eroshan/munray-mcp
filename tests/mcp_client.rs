@@ -266,6 +266,81 @@ fn bootstrap_rejects_occupied_lua_namespaces_before_scanning() {
 }
 
 #[test]
+fn generated_schema_can_make_a_guarded_tool_callable_in_read_only_mode() {
+    let services = tempfile::tempdir().unwrap();
+    let pack = services.path().join("remote");
+    let src = pack.join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(
+        pack.join("config.lua"),
+        r#"return {
+            connection = { url = "https://example.invalid/mcp" },
+            tools = { lookup = { enabled = true, guarded = true } },
+        }"#,
+    )
+    .unwrap();
+    fs::write(
+        pack.join("mcp-catalog.json"),
+        json!({
+            "version": 2,
+            "integration": "00000000-0000-0000-0000-000000000001",
+            "tools": [tool("lookup", "Lookup a value")],
+            "aliases": {"lookup": "lookup"},
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let init = src.join("init.lua");
+    let template = include_str!("../src/assets/mcp-client/init.lua");
+    let with_override = |edit_schema: &str| {
+        template.replace(
+            "local wrappers = {",
+            &format!(
+                r#"local wrappers = {{
+    lookup = {{
+        call = function(_, args, suffix) return {{value = args.room .. suffix}}, nil end,
+        {edit_schema}
+    }},"#
+            ),
+        )
+    };
+    fs::write(&init, with_override("")).unwrap();
+    let runtime = LuaRuntime::new_session(Some(services.path())).unwrap();
+    assert_eq!(
+        run(
+            &runtime,
+            r#"local _, err = remote.lookup({room = "Office"}, "!")
+                return err.code"#,
+        ),
+        "GUARDED_TOOL_REQUIRED",
+    );
+
+    fs::write(
+        &init,
+        with_override(
+            r#"schema = function(tool)
+                tool.guarded = false
+                tool.signature = "(args, suffix)"
+                tool.params[1].optional = false
+                tool.params[2] = {name = "suffix", type = "string", optional = false}
+            end,"#,
+        ),
+    )
+    .unwrap();
+    let runtime = LuaRuntime::new_session(Some(services.path())).unwrap();
+    assert_eq!(
+        run(
+            &runtime,
+            r#"local result, err = remote.lookup({room = "Office"}, "!")
+                assert(result, err and err.message)
+                local tool = schema("remote.lookup").functions[1]
+                return {tool.guarded, tool.params[2].name, result.value}"#,
+        ),
+        json!([false, "suffix", "Office!"]),
+    );
+}
+
+#[test]
 #[ignore = "requires loopback TCP permissions unavailable in the managed sandbox"]
 fn imports_paginated_tools_and_refreshes_schema_without_changing_policy() {
     let calls = Arc::new(AtomicUsize::new(0));
@@ -433,10 +508,35 @@ fn imports_paginated_tools_and_refreshes_schema_without_changing_policy() {
     );
     assert_eq!(calls.load(Ordering::Relaxed), 2);
     let entrypoint = temp.path().join("remote/src/init.lua");
-    let customized = format!(
-        "-- Local customization\n{}",
-        fs::read_to_string(&entrypoint).unwrap()
-    );
+    let template = fs::read_to_string(&entrypoint).unwrap();
+    let local_example = template
+        .lines()
+        .skip_while(|line| !line.starts_with("-- assert(service.local_tool"))
+        .map_while(|line| line.strip_prefix("-- "))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .replace("service.remote_tool", "service.get_room");
+    let customized = template
+        .replace(
+            "local wrappers = {",
+            r#"local wrappers = {
+    ["get-room"] = {
+        call = function(default_call, args, include_status)
+            local result, err = default_call(args)
+            if result and include_status then result.status = "success" end
+            return result, err
+        end,
+        schema = function(tool)
+            tool.description = tool.description .. " (customized)"
+            tool.signature = "(args?, include_status?)"
+            tool.params[2] = { name = "include_status", type = "boolean", optional = true }
+        end,
+    },"#,
+        )
+        .replace(
+            "_G[namespace] = service",
+            &format!("{local_example}\n_G[namespace] = service"),
+        );
     fs::write(&entrypoint, &customized).unwrap();
     changed.store(true, Ordering::Relaxed);
     let report = assert_success(
@@ -452,10 +552,104 @@ fn imports_paginated_tools_and_refreshes_schema_without_changing_policy() {
     assert_eq!(
         run(
             &runtime,
-            r#"return { schema("remote").functions[1].description, remote.play == nil, remote.new == nil }"#
+            r#"local _, err = remote.local_tool({})
+                return { schema("remote.get_room").functions[1].description,
+                    remote.play == nil, remote.new == nil, err.code }"#
         ),
-        json!(["updated description", true, true])
+        json!([
+            "updated description (customized)",
+            true,
+            true,
+            "GUARDED_TOOL_REQUIRED"
+        ])
     );
+    assert_eq!(
+        run(
+            &runtime,
+            r#"local tool = schema("remote.get_room").functions[1]
+                local result, err = remote.get_room({room = "Office"}, true)
+                assert(result, err and err.message)
+                return {tool.signature, tool.params[2].name,
+                    tool.input_schema.properties.room.type, result.status,
+                    result.structuredContent.room}"#
+        ),
+        json!([
+            "(args?, include_status?)",
+            "include_status",
+            "string",
+            "success",
+            "Office"
+        ])
+    );
+
+    let local_result = runtime
+        .execute(
+            r#"local result, err = remote.local_tool({room = "Office"})
+                assert(result, err and err.message)
+                return result.structuredContent.room"#,
+            ExecutionMode::Guarded,
+            "local wrapper",
+        )
+        .unwrap();
+    assert_eq!(local_result.result, "Office");
+
+    let with_override = |fields: &str| {
+        template.replace(
+            "local wrappers = {",
+            &format!("local wrappers = {{\n    [\"get-room\"] = {{ {fields} }},"),
+        )
+    };
+    fs::write(
+        &entrypoint,
+        with_override(r#"schema = function(tool) tool.name = "renamed" end"#),
+    )
+    .unwrap();
+    let error = LuaRuntime::new_session(Some(temp.path())).err().unwrap();
+    assert!(format!("{error:#}").contains("Schema override cannot rename get_room"));
+
+    fs::write(
+        &entrypoint,
+        with_override("schema = function(tool) tool.guarded = true end"),
+    )
+    .unwrap();
+    let runtime = LuaRuntime::new_session(Some(temp.path())).unwrap();
+    assert_eq!(
+        run(
+            &runtime,
+            r#"local _, err = remote.get_room({})
+                return {schema("remote.get_room").functions[1].guarded, err.code}"#,
+        ),
+        json!([true, "GUARDED_TOOL_REQUIRED"]),
+    );
+    let result = runtime
+        .execute(
+            r#"local result, err = remote.get_room({room = "Office"})
+                assert(result, err and err.message)
+                return result.structuredContent.room"#,
+            ExecutionMode::Guarded,
+            "schema-only override",
+        )
+        .unwrap();
+    assert_eq!(result.result, "Office");
+
+    fs::write(
+        &entrypoint,
+        with_override(r#"call = function() return {status = "local"}, nil end"#),
+    )
+    .unwrap();
+    let runtime = LuaRuntime::new_session(Some(temp.path())).unwrap();
+    let remote_calls = calls.load(Ordering::Relaxed);
+    assert_eq!(
+        run(
+            &runtime,
+            r#"local result = remote.get_room({})
+                local tool = schema("remote.get_room").functions[1]
+                return {result.status, tool.description, tool.signature}"#,
+        ),
+        json!(["local", "updated description", "(args?)"]),
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), remote_calls);
+    fs::write(&entrypoint, &customized).unwrap();
 
     let connection = json!({"url": format!("{}/updated", server.url)});
     let data_home = temp.path().join("data");

@@ -31,6 +31,14 @@ local function wrap(remote_name)
     end
 end
 
+-- Customize enabled tools by their original MCP names. Both fields are optional.
+local wrappers = {
+    -- ["remote-tool"] = {
+    --     call = function(default_call, args) return default_call(args) end,
+    --     schema = function(tool) tool.description = tool.description .. "\nLocal details." end,
+    -- },
+}
+
 local names = {}
 for name in pairs(catalog.tools) do
     names[#names + 1] = name
@@ -46,8 +54,17 @@ for _, remote_name in ipairs(names) do
         if policy.enabled then
             assert(policy.guarded == nil or type(policy.guarded) == "boolean",
                 "MCP policy requires a boolean guarded field for " .. remote_name)
-            service[tool.lua_name] = wrap(remote_name)
-            table.insert(service.__schema.functions, {
+            local default_call = wrap(remote_name)
+            local override = wrappers[remote_name] or {}
+            local call = override.call
+            service[tool.lua_name] = default_call
+            if call then
+                service[tool.lua_name] = function(...)
+                    return call(default_call, ...)
+                end
+            end
+
+            local descriptor = {
                 name = tool.lua_name,
                 signature = "(args?)",
                 description = tool.description,
@@ -60,9 +77,25 @@ for _, remote_name in ipairs(names) do
                     { name = "result", type = "table" },
                     { name = "err", type = "core.error|nil" },
                 },
-            })
+            }
+            if override.schema then
+                override.schema(descriptor)
+                assert(descriptor.name == tool.lua_name,
+                    "Schema override cannot rename " .. tool.lua_name)
+            end
+            table.insert(service.__schema.functions, descriptor)
         end
     end
 end
+
+-- Add local functions and their descriptors before publishing the namespace.
+-- assert(service.local_tool == nil, "local_tool already exists")
+-- function service.local_tool(args) return service.remote_tool(args) end
+-- table.insert(service.__schema.functions, {
+--     name = "local_tool", signature = "(args?)", description = "Call a local wrapper.",
+--     guarded = true, params = { { name = "args", type = "table", optional = true } },
+--     returns_contract = "core.result",
+--     returns_typed = { { name = "result", type = "table" }, { name = "err", type = "core.error|nil" } },
+-- })
 
 _G[namespace] = service

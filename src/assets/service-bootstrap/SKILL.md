@@ -60,6 +60,14 @@ read-only Lua scripts. Refresh definitions with `munray svc refresh <name>`,
 then create a new Lua session to load the catalog and policy. New tools appear
 after you add their policy entries.
 
+Customize enabled tools in `src/init.lua` under `wrappers`, keyed by original
+MCP names. Optional `call(default_call, ...)` changes execution and optional
+`schema(tool)` edits the generated descriptor in place. Keep its `name`.
+An explicit `tool.guarded` assignment takes precedence over `config.lua`.
+Update `signature` and `params` when public arguments change. Add custom
+functions with their own descriptors after the catalog loop. Refresh
+preserves the entrypoint.
+
 The config can use trusted core Lua APIs such as `json.decode` and `sys.*`.
 Refresh evaluates it without loading other service packs and uses the normal
 store path resolution for persistent values read through `kv.get`.
