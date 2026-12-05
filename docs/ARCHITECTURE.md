@@ -358,6 +358,9 @@ resolution for persistent APIs such as `kv.get`. With no configured path or
 data home, it uses an in-memory store. Refresh does not load other service
 packs. The generated entrypoint itself performs no network requests. The
 Lua template builds one schema-backed function per enabled catalog entry.
+The entrypoint can override its call and edit its generated descriptor before
+registration. It can also register custom functions with their own descriptors.
+Catalog refresh preserves these entrypoint edits.
 It uses `sys.mcp.auth` for the configured connection and `sys.mcp.tool_call`
 for each outbound tool invocation. The
 normal execution-mode gate applies before the function can start a network
