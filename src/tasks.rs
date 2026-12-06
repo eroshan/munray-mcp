@@ -138,6 +138,9 @@ impl Manager {
         // still runs on the caller's thread, then restore it in the worker.
         let deadline = crate::deadline::snapshot();
         let job: Job = Box::new(move || {
+            if cancellation.load(Ordering::Acquire) {
+                return;
+            }
             let state = catch_unwind(AssertUnwindSafe(|| {
                 let _deadline = crate::deadline::enter_snapshot(deadline);
                 match function(Arc::clone(&cancellation)) {
@@ -248,27 +251,14 @@ pub(crate) fn register(
                         .collect::<mlua::Result<Vec<_>>>()?;
                     let timeout_seconds = opts
                         .as_ref()
-                        .and_then(|opts| opts.get::<f64>("timeout").ok())
-                        .filter(|timeout| timeout.is_finite() && *timeout > 0.0)
-                        .unwrap_or(60.0);
-                    let Ok(timeout) = Duration::try_from_secs_f64(timeout_seconds) else {
-                        return lua_error(
-                            lua,
-                            "VALIDATION",
-                            "CLI timeout is out of range".into(),
-                            false,
-                        );
+                        .and_then(|opts| opts.get::<f64>("timeout").ok());
+                    let _deadline = match crate::deadline::enter_transport(timeout_seconds) {
+                        Ok(deadline) => deadline,
+                        Err(message) => return lua_error(lua, "VALIDATION", message.into(), false),
                     };
                     let cwd = opts.and_then(|opts| opts.get::<String>("cwd").ok());
                     match manager.start(move |cancellation| {
-                        run_command(
-                            &tool,
-                            &args,
-                            cwd.as_deref(),
-                            timeout,
-                            parse_json,
-                            &cancellation,
-                        )
+                        run_command(&tool, &args, cwd.as_deref(), parse_json, &cancellation)
                     }) {
                         Ok(id) => Ok((Value::String(lua.create_string(&id)?), Value::Nil)),
                         Err(error) => lua_error(lua, "TOO_MANY_TASKS", error, true),
@@ -390,7 +380,6 @@ fn run_command(
     tool: &str,
     args: &[String],
     cwd: Option<&str>,
-    timeout: Duration,
     parse_json: bool,
     cancellation: &AtomicBool,
 ) -> Result<JsonValue, TaskFailure> {
@@ -399,7 +388,7 @@ fn run_command(
     if let Some(cwd) = cwd {
         command.current_dir(cwd);
     }
-    let Some(timeout) = crate::deadline::effective(timeout) else {
+    let Some(timeout) = crate::deadline::effective(Duration::MAX) else {
         return Err(TaskFailure::new(
             "TIMEOUT",
             "execution deadline exceeded",
@@ -412,7 +401,14 @@ fn run_command(
         200 * 1024 * 1024,
         Some(cancellation),
     )
-    .map_err(|error| TaskFailure::new("CLI_ERROR", error.to_string(), true))?;
+    .map_err(|error| {
+        let code = if error.kind() == std::io::ErrorKind::TimedOut {
+            "TIMEOUT"
+        } else {
+            "CLI_ERROR"
+        };
+        TaskFailure::new(code, error.to_string(), true)
+    })?;
     if output.timed_out {
         return Err(TaskFailure::new(
             "TIMEOUT",
@@ -473,6 +469,55 @@ fn now_ms() -> u128 {
 mod tests {
     use super::*;
     use crate::runtime::{ExecutionMode, LuaRuntime};
+
+    #[test]
+    fn cancelled_queued_task_does_not_run_its_callback() {
+        let workers = Manager::new();
+        let (ready, started) = std::sync::mpsc::channel();
+        let mut releases = Vec::new();
+        for _ in 0..WORKERS {
+            let (release, gate) = std::sync::mpsc::channel();
+            releases.push(release);
+            let ready = ready.clone();
+            workers
+                .start(move |_| {
+                    ready.send(()).unwrap();
+                    let _ = gate.recv();
+                    Ok(JsonValue::Null)
+                })
+                .unwrap();
+        }
+        for _ in 0..WORKERS {
+            started.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+
+        let queued = Manager::new();
+        let ran = Arc::new(AtomicBool::new(false));
+        let ran_in_worker = Arc::clone(&ran);
+        let id = queued
+            .start(move |_| {
+                ran_in_worker.store(true, Ordering::Release);
+                Ok(JsonValue::Null)
+            })
+            .unwrap();
+        queued.cancel_all();
+
+        // Release one worker and wait for a job queued after the cancelled one.
+        let (finished, observed) = std::sync::mpsc::channel();
+        workers
+            .start(move |_| {
+                finished.send(()).unwrap();
+                Ok(JsonValue::Null)
+            })
+            .unwrap();
+        releases.pop().unwrap().send(()).unwrap();
+        observed.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(!ran.load(Ordering::Acquire));
+        assert!(matches!(
+            queued.tasks.lock()[&id].state,
+            TaskState::Cancelled
+        ));
+    }
 
     #[test]
     fn panicking_job_reports_failure_and_releases_protection_when_read() {

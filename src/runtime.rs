@@ -1555,17 +1555,21 @@ fn run_cli(
     {
         command.current_dir(cwd);
     }
-    let timeout = opts
+    let timeout_secs = opts
         .as_ref()
-        .and_then(|opts| opts.get::<f64>("timeout").ok())
-        .filter(|timeout| timeout.is_finite() && *timeout > 0.0)
-        .unwrap_or(60.0);
-    let Some(timeout) = crate::deadline::effective(std::time::Duration::from_secs_f64(timeout))
-    else {
+        .and_then(|opts| opts.get::<f64>("timeout").ok());
+    let _deadline = match crate::deadline::enter_transport(timeout_secs) {
+        Ok(deadline) => deadline,
+        Err(message) => return lua_error(lua, "VALIDATION", message.into(), false),
+    };
+    let Some(timeout) = crate::deadline::effective(std::time::Duration::MAX) else {
         return lua_error(lua, "TIMEOUT", "execution deadline exceeded".into(), true);
     };
     let output = match crate::process::capture(&mut command, timeout, 200 * 1024 * 1024) {
         Ok(output) => output,
+        Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
+            return lua_error(lua, "TIMEOUT", error.to_string(), true);
+        }
         Err(error) => return lua_error(lua, "CLI_ERROR", error.to_string(), true),
     };
     if output.timed_out {

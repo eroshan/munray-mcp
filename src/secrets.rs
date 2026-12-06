@@ -1,11 +1,10 @@
 use std::{
     collections::HashMap,
-    process::{Command, Stdio},
+    process::Command,
     sync::{
         Arc, OnceLock, Weak,
         atomic::{AtomicBool, Ordering},
     },
-    thread,
     time::{Duration, Instant},
 };
 
@@ -18,6 +17,7 @@ use crate::runtime::lua_error;
 /// Command references cannot outlive their runtime's CLI allowlist. Keep the
 /// compatibility lookup bounded and prune expired runtime-owned definitions.
 const MAX_COMMANDS: usize = 1_024;
+const MAX_SECRET_STDOUT: usize = 1024 * 1024;
 static COMMANDS: OnceLock<Mutex<HashMap<String, Arc<CommandSecret>>>> = OnceLock::new();
 
 pub(crate) fn cleanup() {
@@ -221,34 +221,31 @@ fn resolve_command(id: &str) -> Result<String, SecretError> {
 fn execute(tool: &str, args: &[String], timeout: Duration) -> Result<String, SecretError> {
     let timeout = crate::deadline::effective(timeout)
         .ok_or_else(|| failure("TIMEOUT", "execution deadline exceeded", true))?;
-    let mut child = Command::new(tool)
-        .args(args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| failure("SECRET_COMMAND_FAILED", error.to_string(), true))?;
-    let started = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if started.elapsed() < timeout => thread::sleep(Duration::from_millis(10)),
-            Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(failure(
-                    "TIMEOUT",
-                    format!("secret command timed out after {}s", timeout.as_secs()),
-                    true,
-                ));
-            }
-            Err(error) => {
-                return Err(failure("SECRET_COMMAND_FAILED", error.to_string(), true));
-            }
-        }
+    let mut command = Command::new(tool);
+    command.args(args);
+    let output =
+        crate::process::capture(&mut command, timeout, MAX_SECRET_STDOUT).map_err(|error| {
+            let code = if error.kind() == std::io::ErrorKind::TimedOut {
+                "TIMEOUT"
+            } else {
+                "SECRET_COMMAND_FAILED"
+            };
+            failure(code, error.to_string(), true)
+        })?;
+    if output.timed_out {
+        return Err(failure(
+            "TIMEOUT",
+            format!("secret command timed out after {}ms", timeout.as_millis()),
+            true,
+        ));
     }
-    let output = child
-        .wait_with_output()
-        .map_err(|error| failure("SECRET_COMMAND_FAILED", error.to_string(), true))?;
+    if output.stdout_exceeded {
+        return Err(failure(
+            "RESULT_TOO_LARGE",
+            "secret command stdout exceeds 1 MiB",
+            false,
+        ));
+    }
     if !output.status.success() {
         return Err(failure(
             "SECRET_COMMAND_FAILED",
@@ -283,6 +280,40 @@ mod tests {
     use mlua::LuaSerdeExt;
 
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn command_secret_caps_both_output_streams() {
+        let args = [
+            "-c".into(),
+            "dd if=/dev/zero bs=1024 count=1025 2>/dev/null".into(),
+        ];
+        let error = execute("sh", &args, Duration::from_secs(5)).unwrap_err();
+        assert_eq!(error.code, "RESULT_TOO_LARGE");
+
+        let args = [
+            "-c".into(),
+            "dd if=/dev/zero bs=1024 count=1025 1>&2 2>/dev/null; exit 1".into(),
+        ];
+        let error = execute("sh", &args, Duration::from_secs(5)).unwrap_err();
+        assert_eq!(error.code, "SECRET_COMMAND_FAILED");
+        assert_eq!(error.message.len(), 1024 * 1024);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn command_secret_honors_the_caller_deadline_while_draining_output() {
+        let started = Instant::now();
+        let _deadline = crate::deadline::enter(Some(Duration::from_millis(100)));
+        let error = execute(
+            "sh",
+            &["-c".into(), "sleep 2 & printf secret-value".into()],
+            Duration::from_secs(10),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "TIMEOUT");
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
 
     #[test]
     fn command_secret_is_allowlisted_and_resolved() {

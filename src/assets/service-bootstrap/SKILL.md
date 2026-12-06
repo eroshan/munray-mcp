@@ -259,9 +259,14 @@ primitive from `munray sys list --format markdown`:
   `vfs.write_text` creates missing parent directories. `vfs.expose` requires
   guarded mode and creates host-visible copies.
 
-The active caller deadline limits transport work. Set a transport timeout only
-when the upstream operation needs a smaller bound; it cannot extend the caller
-deadline.
+CLI, HTTP, GraphQL, and blob capture use the caller's remaining execution budget
+when `opts.timeout` is omitted, with a 60-second default when there is no
+caller deadline. An explicit `opts.timeout` in seconds can shorten that
+budget. Each HTTP request, including a paginated request, shares one budget
+across authorization, retries, and response reading. Background transports
+capture their deadline when started, so waiting in the worker queue uses the
+same budget. For MCP calls, `timeout_ms` sets the Lua execution budget in
+milliseconds.
 
 ## Examples and tests
 

@@ -187,8 +187,9 @@ Some expensive read-only operations may be exposed as **delayed/background tasks
 Rules:
 
 - Service packs must not run Lua in the background; background work runs in Rust and returns a **Task handle** (`task_id`, a string).
-- Starting async work is done via `sys.cli.start_text`, `sys.cli.start_json`, or `sys.http.start_request` (see Transport Primitives below).
-- Async start calls snapshot the caller's remaining execution deadline at start time. Any transport/provider timeout inside the task is capped by that external deadline snapshot, but the task is not cancelled just because the start call already returned.
+- Start async work with `sys.cli.start_text`, `sys.cli.start_json`, `sys.http.start_request`, or `sys.graphql.start_request`.
+- Async start calls capture the transport deadline at submission. The worker queue consumes that budget. Returning the task ID leaves execution running in the background.
+- Cancelling a queued task prevents its callback from running.
 - Polling and retrieving results is done via the core `async_task.*` API:
   - `async_task.status(task_id) -> (status, err)`
   - `async_task.result(task_id, opts?) -> (result, err)` (must return `nil, {code="NOT_READY", ...}` while running)
@@ -378,8 +379,8 @@ Use `munray sys list` for the runtime-reflected primitive catalog. Its default i
   - `sys.cli.start_json(tool, args, opts?) -> (task_id|nil, err)`
 - HTTP (sync):
   - `sys.http.request(method, base_url, path, opts?) -> (value|nil, err)`
-  - HTTP/GraphQL transport inherits the active caller deadline end-to-end (including auth resolution and retries) and only falls back to the shared 60s default when no caller deadline exists.
-  - `opts` supports `{query:table?, headers:table?, auth:AuthRef?, body:any?}`
+  - Each HTTP/GraphQL request shares one deadline across auth resolution, retries, and response reading. Without `opts.timeout`, it inherits the caller deadline or defaults to 60 seconds when there is no caller deadline. An explicit timeout in seconds can shorten that budget.
+  - `opts` supports `{query:table?, headers:table?, auth:AuthRef?, body:any?, timeout:number(seconds)?}`
 - HTTP (iter):
   - `sys.http.list(method, base_url, path, opts) -> iterator` (throws mid-stream on transport/decoding failures)
   - `opts.pagination` may also include `missing_items_as_empty:boolean` to treat a missing `items_path` field as an empty page/result instead of an extraction error. Use this only for APIs that legitimately omit the collection field on empty results.
@@ -414,6 +415,7 @@ Use `munray sys list` for the runtime-reflected primitive catalog. Its default i
   - `sys.secrets.env(name) -> (SecretRef|nil, err)`
   - `sys.secrets.command(spec) -> (SecretRef|nil, err)`
     - `spec`: `{ tool:string, args:string[]?, timeout:number(seconds)?, ttl_s:number? }`
+    - Resolution rejects stdout over 1 MiB with `RESULT_TOO_LARGE` and retains up to 1 MiB of stderr for errors.
 - Auth (raw):
   - `sys.auth.basic(user_ref, pass_ref) -> (AuthRef|nil, err)`
   - `sys.auth.bearer(token_ref) -> (AuthRef|nil, err)`
@@ -434,6 +436,7 @@ Use `munray sys list` for the runtime-reflected primitive catalog. Its default i
 ### 6.0.1 Blob handles (binary-safe)
 
 The core also exposes **opaque blob handles** for binary data capture. Blob bytes are never surfaced to Lua as strings; they can only be written to VFS via `sys.vfs.write_blob`.
+CLI and HTTP blob capture use the same timeout contract as their underlying transports.
 
 - `sys.blob.from_cli(tool, args, opts?) -> (blob|nil, err)`
   - Captures **stdout bytes** from a CLI invocation.

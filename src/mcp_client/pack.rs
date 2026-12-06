@@ -529,22 +529,17 @@ fn invoke(
             }
         },
     };
-    let Some(budget) = crate::deadline::effective(Duration::from_secs(
-        if crate::deadline::snapshot().is_some() {
-            600
-        } else {
-            60
-        },
-    )) else {
+    let deadline = crate::deadline::transport_deadline(None)
+        .expect("the default MCP transport timeout fits in Instant");
+    if deadline <= Instant::now() {
         return lua_error(lua, "MCP_TIMEOUT", "MCP call timed out".to_owned(), true);
-    };
+    }
     let runtime = match client_runtime() {
         Ok(runtime) => runtime,
         Err(error) => return lua_error(lua, "MCP_CLIENT_ERROR", error.to_string(), false),
     };
     let (send, receive) = mpsc::sync_channel(1);
     let tool = tool.to_owned();
-    let deadline = Instant::now() + budget;
     let operation = runtime.spawn(async move {
         let result = tokio::time::timeout_at(
             deadline.into(),
@@ -553,7 +548,7 @@ fn invoke(
         .await;
         let _ = send.send(result);
     });
-    let response = match receive.recv_timeout(budget) {
+    let response = match receive.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
         Ok(Ok(Ok(response))) => response,
         Ok(Ok(Err(error))) => {
             return lua_error(lua, "MCP_CALL_FAILED", format!("{error:#}"), false);

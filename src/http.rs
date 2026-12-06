@@ -60,6 +60,12 @@ pub(crate) fn register(lua: &Lua, raw: &Table, tasks: crate::tasks::Manager) -> 
         lua.create_function(
             move |lua, (method, base_url, path, opts): (String, String, String, Option<Table>)| {
                 let opts = options(lua, opts)?;
+                let _deadline = match request_deadline(&opts) {
+                    Ok(deadline) => deadline,
+                    Err(error) => {
+                        return lua_error(lua, &error.code, error.message, error.recoverable);
+                    }
+                };
                 match http_tasks.start(move |cancellation| {
                     request_cancellable(&method, &base_url, &path, &opts, Some(&cancellation))
                         .map_err(|error| {
@@ -108,6 +114,12 @@ pub(crate) fn register(lua: &Lua, raw: &Table, tasks: crate::tasks::Manager) -> 
         lua.create_function(
             move |lua, (base_url, document, opts): (String, String, Option<Table>)| {
                 let opts = options(lua, opts)?;
+                let _deadline = match request_deadline(&opts) {
+                    Ok(deadline) => deadline,
+                    Err(error) => {
+                        return lua_error(lua, &error.code, error.message, error.recoverable);
+                    }
+                };
                 match tasks.start(move |cancellation| {
                     graphql_request_cancellable(&base_url, &document, opts, Some(&cancellation))
                         .map_err(|error| {
@@ -718,6 +730,13 @@ fn request(
     request_cancellable(method, base_url, path, opts, None)
 }
 
+fn request_deadline(
+    opts: &Map<String, JsonValue>,
+) -> Result<crate::deadline::Guard, TransportError> {
+    crate::deadline::enter_transport(opts.get("timeout").and_then(JsonValue::as_f64))
+        .map_err(validation)
+}
+
 fn request_cancellable(
     method: &str,
     base_url: &str,
@@ -725,6 +744,7 @@ fn request_cancellable(
     opts: &Map<String, JsonValue>,
     cancellation: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<JsonValue, TransportError> {
+    let _deadline = request_deadline(opts)?;
     if cancellation.is_some_and(|cancelled| cancelled.load(std::sync::atomic::Ordering::Acquire)) {
         return Err(TransportError {
             code: "CANCELLED".into(),
@@ -735,12 +755,6 @@ fn request_cancellable(
     let method = Method::from_bytes(method.as_bytes()).map_err(validation)?;
     let mut url = compose_url(base_url, path)?;
     append_query(&mut url, opts.get("query"));
-    let requested_timeout = opts
-        .get("timeout")
-        .and_then(JsonValue::as_f64)
-        .filter(|timeout| timeout.is_finite() && *timeout > 0.0)
-        .unwrap_or(60.0);
-    let requested_timeout = Duration::from_secs_f64(requested_timeout);
     let client = client()?;
     let mut rate_retries = 0;
     let mut auth_retries = 0;
@@ -754,11 +768,11 @@ fn request_cancellable(
                 recoverable: false,
             });
         }
-        let timeout = crate::deadline::effective(requested_timeout)
-            .ok_or_else(|| timeout_error("execution deadline exceeded"))?;
+        if crate::deadline::expired() {
+            return Err(timeout_error("execution deadline exceeded"));
+        }
         let mut builder = client
             .request(method.clone(), url.clone())
-            .timeout(timeout)
             .header("Accept", "application/json");
         builder = apply_headers(builder, opts.get("headers"))?;
         if let Some(auth) = opts.get("auth") {
@@ -767,7 +781,9 @@ fn request_cancellable(
         if let Some(body) = opts.get("body") {
             builder = builder.json(body);
         }
-        let response = builder.send().map_err(reqwest_error)?;
+        let timeout = crate::deadline::effective(Duration::MAX)
+            .ok_or_else(|| timeout_error("execution deadline exceeded"))?;
+        let response = builder.timeout(timeout).send().map_err(reqwest_error)?;
         let status = response.status();
         if status.as_u16() == 401
             && auth_retries == 0
@@ -805,7 +821,9 @@ fn request_cancellable(
                             recoverable: false,
                         });
                     }
-                    thread::sleep(Duration::from_millis(20));
+                    thread::sleep(
+                        Duration::from_millis(20).min(wait.saturating_sub(started.elapsed())),
+                    );
                 }
                 continue;
             }
@@ -830,7 +848,7 @@ fn request_cancellable(
         response
             .take(max_bytes.saturating_add(1) as u64)
             .read_to_end(&mut bytes)
-            .map_err(http_error)?;
+            .map_err(response_read_error)?;
         if bytes.len() > max_bytes {
             return Err(TransportError {
                 code: "RESULT_TOO_LARGE".into(),
@@ -874,26 +892,24 @@ pub(crate) fn request_bytes(
     opts: &Map<String, JsonValue>,
     max_bytes: usize,
 ) -> Result<Vec<u8>, TransportError> {
+    let _deadline = request_deadline(opts)?;
     let method = Method::from_bytes(method.as_bytes()).map_err(validation)?;
     let mut url = compose_url(base_url, path)?;
     append_query(&mut url, opts.get("query"));
-    let requested_timeout = opts
-        .get("timeout")
-        .and_then(JsonValue::as_f64)
-        .filter(|timeout| timeout.is_finite() && *timeout > 0.0)
-        .unwrap_or(60.0);
-    let requested_timeout = Duration::from_secs_f64(requested_timeout);
     let client = client()?;
     let mut auth_retries = 0;
     let response = loop {
-        let timeout = crate::deadline::effective(requested_timeout)
-            .ok_or_else(|| timeout_error("execution deadline exceeded"))?;
-        let mut builder = client.request(method.clone(), url.clone()).timeout(timeout);
+        if crate::deadline::expired() {
+            return Err(timeout_error("execution deadline exceeded"));
+        }
+        let mut builder = client.request(method.clone(), url.clone());
         builder = apply_headers(builder, opts.get("headers"))?;
         if let Some(auth) = opts.get("auth") {
             builder = apply_auth(builder, auth)?;
         }
-        let response = builder.send().map_err(reqwest_error)?;
+        let timeout = crate::deadline::effective(Duration::MAX)
+            .ok_or_else(|| timeout_error("execution deadline exceeded"))?;
+        let response = builder.timeout(timeout).send().map_err(reqwest_error)?;
         if response.status().as_u16() == 401
             && auth_retries == 0
             && opts
@@ -915,7 +931,7 @@ pub(crate) fn request_bytes(
     response
         .take(read_limit as u64)
         .read_to_end(&mut body)
-        .map_err(http_error)?;
+        .map_err(response_read_error)?;
     if !status.is_success() {
         return Err(TransportError {
             code: "HTTP_ERROR".to_owned(),
@@ -1110,6 +1126,13 @@ fn reqwest_error(error: reqwest::Error) -> TransportError {
         http_error(error)
     }
 }
+fn response_read_error(error: std::io::Error) -> TransportError {
+    if error.kind() == std::io::ErrorKind::TimedOut || crate::deadline::expired() {
+        timeout_error(error.to_string())
+    } else {
+        http_error(error)
+    }
+}
 fn timeout_error(message: impl Into<String>) -> TransportError {
     TransportError {
         code: "TIMEOUT".into(),
@@ -1133,6 +1156,21 @@ fn truncate(value: &str, length: usize) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expired_budget_stops_http_before_resolving_authentication() {
+        let opts = serde_json::from_value(json!({
+            "auth": {"kind": "bearer", "token": {"kind": "command", "id": "missing"}}
+        }))
+        .unwrap();
+        let _deadline = crate::deadline::enter_snapshot(Some(
+            std::time::Instant::now() - Duration::from_secs(1),
+        ));
+        let error = request("GET", "https://example.test", "/", &opts).unwrap_err();
+        assert_eq!(error.code, "TIMEOUT");
+        let error = request_bytes("GET", "https://example.test", "/", &opts, 1024).unwrap_err();
+        assert_eq!(error.code, "TIMEOUT");
+    }
 
     #[test]
     fn url_composition_preserves_base_prefix() {

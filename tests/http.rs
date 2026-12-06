@@ -51,6 +51,26 @@ fn http_request_preserves_base_path_and_decodes_json() {
 
 #[test]
 #[ignore = "requires loopback TCP permissions unavailable in the managed sandbox"]
+fn http_retry_cannot_outlive_the_transport_timeout() {
+    let base = one_shot_server(
+        "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    );
+    let runtime = LuaRuntime::new(None).unwrap();
+    let code = format!(
+        "local _, err = sys.http.request('GET', '{base}', '/items', {{ timeout = 0.5 }})\nreturn err"
+    );
+    let result = runtime
+        .execute(&code, ExecutionMode::ReadOnly, "<test>")
+        .unwrap();
+    assert_eq!(result.result["code"], "TIMEOUT");
+    assert_eq!(
+        result.result["message"],
+        "execution deadline would expire before HTTP retry"
+    );
+}
+
+#[test]
+#[ignore = "requires loopback TCP permissions unavailable in the managed sandbox"]
 fn graphql_request_returns_data_by_default() {
     let base = one_shot_server(
         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 28\r\nConnection: close\r\n\r\n{\"data\":{\"viewer\":{\"id\":7}}}",

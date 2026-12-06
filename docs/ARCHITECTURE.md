@@ -260,7 +260,7 @@ Before each execution the runtime:
 
 The hook checks every 10,000 Lua instructions. MCP supplies a timeout; the local CLI currently calls `execute` without an overall Lua timeout, so pure Lua code can run indefinitely there.
 
-The thread-local deadline constrains synchronous nested operations, including CLI capture, HTTP, blob capture, command secrets, task waits, and VFS ZIP subprocesses. Nested operations clamp their requested timeout to the active deadline. Async task starts snapshot the caller's absolute deadline and restore it in the worker, so CLI/HTTP work cannot outlive the originating MCP deadline. Task cancellation is additionally propagated to CLI and HTTP task loops.
+The thread-local deadline constrains nested operations, including CLI capture, HTTP, blob capture, command secrets, task waits, and VFS ZIP extraction. CLI, HTTP, GraphQL, and blob capture inherit the caller's remaining budget when they have no explicit timeout. Without a caller deadline or timeout, these transports use 60 seconds. An explicit timeout can shorten the budget. Async transports capture their deadline at submission, so time in the worker queue consumes that budget. Workers skip jobs cancelled while queued. Task cancellation is additionally propagated to CLI and HTTP task loops.
 
 ### 9.2 Output and return conversion
 
@@ -321,7 +321,7 @@ The public `base64` namespace uses standard RFC 4648 Base64 with canonical paddi
 
 ### 11.2 CLI and process capture
 
-Synchronous CLI calls poll the child every 10 ms, drain stdout/stderr concurrently, and kill the immediate child on timeout. Stdout is capped at 200 MiB by default and stderr retention at 1 MiB; readers continue draining after the retained cap to avoid pipe deadlock. Child process groups are not managed, so descendants can outlive a killed parent.
+CLI capture drains stdout and stderr concurrently until the command exits and both pipes close, or until the deadline expires or the task is cancelled. This deadline also applies when a descendant keeps a pipe open after the command exits. Stdout retention defaults to 200 MiB and stderr retention to 1 MiB. Readers continue draining after those caps until completion, timeout, or cancellation. On Unix, timeout and cancellation terminate the process group. On Windows, they terminate the immediate child and stop reading from the pipes.
 
 Text mode decodes stdout lossily as UTF-8. JSON mode parses stdout as JSON. Nonzero exits return `CLI_ERROR`; timeout and output overflow use separate error codes.
 
@@ -422,7 +422,8 @@ Secret and auth references are Lua tables, not opaque userdata. Environment refe
 Command-secret rules:
 
 - command must be on the runtime CLI allowlist;
-- timeout defaults to 10 seconds and is limited to 30 seconds;
+- timeout defaults to 10 seconds and is limited to 30 seconds. The caller deadline can shorten it, including while stdout and stderr are being drained;
+- stdout over 1 MiB is rejected, and stderr retains up to 1 MiB for error reporting;
 - successful stdout is trimmed, must be non-empty UTF-8, and is cached for `ttl_s` (default one hour); and
 - a command-backed bearer cache is invalidated once after HTTP 401.
 
