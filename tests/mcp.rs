@@ -103,19 +103,43 @@ fn mcp_initializes_lists_tools_and_reuses_session_state() {
         env!("CARGO_PKG_NAME")
     );
     let listed = request(json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}));
-    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 2);
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 2);
+    for (id, name) in [(6, "runLuaScript"), (7, "runGuardedLuaScript")] {
+        let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
+        let schema = &tool["inputSchema"];
+        assert_eq!(schema["properties"]["script"]["type"], "string");
+        assert!(schema["properties"].get("code").is_none());
+        assert!(
+            schema["required"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("script"))
+        );
+        let response = request(json!({
+            "jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": {"name": name, "arguments": {"code": "return 42"}}
+        }));
+        assert_eq!(response["result"]["isError"], true, "{response}");
+        assert!(
+            response["result"]["content"][0]["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("missing field `script`")),
+            "{response}"
+        );
+    }
     request(
-        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"runLuaScript","arguments":{"code":"answer = 41; return answer","session_id":"same"}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"runLuaScript","arguments":{"script":"answer = 41; return answer","session_id":"same"}}}),
     );
     let response = request(
-        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"runLuaScript","arguments":{"code":"answer = answer + 1; return answer","session_id":"same"}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"runLuaScript","arguments":{"script":"answer = answer + 1; return answer","session_id":"same"}}}),
     );
     let payload: Value =
         serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(payload["session_id"], "same");
     assert_eq!(payload["result"], 42);
     let context_response = request(
-        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"runLuaScript","arguments":{"code":"return ctx_init().runtime.server_id","session_id":"same"}}}),
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"runLuaScript","arguments":{"script":"return ctx_init().runtime.server_id","session_id":"same"}}}),
     );
     let context_payload: Value = serde_json::from_str(
         context_response["result"]["content"][0]["text"]
@@ -183,7 +207,7 @@ fn guarded_tool_requires_elicitation_before_execution_and_honors_the_decision() 
             json!({
                 "jsonrpc":"2.0", "id":100 + index, "method":"tools/call",
                 "params":{"name":"runLuaScript","arguments":{
-                    "code":"_G.retained_value = 41; return true",
+                    "script":"_G.retained_value = 41; return true",
                     "session_id":format!("retained-{index}")
                 }}
             }),
@@ -198,7 +222,7 @@ fn guarded_tool_requires_elicitation_before_execution_and_honors_the_decision() 
             line(json!({
                 "jsonrpc":"2.0", "id":2, "method":"tools/call",
                 "params":{"name":"runGuardedLuaScript","arguments":{
-                    "code":"_G.guarded_test_value = 42; return true",
+                    "script":"_G.guarded_test_value = 42; return true",
                     "session_id":"elicitation-test"
                 }}
             }))
@@ -245,7 +269,7 @@ fn guarded_tool_requires_elicitation_before_execution_and_honors_the_decision() 
         json!({
             "jsonrpc":"2.0", "id":201, "method":"tools/call",
             "params":{"name":"runGuardedLuaScript","arguments":{
-                "code":"_G.guarded_test_value = 99", "session_id":"elicitation-test"
+                "script":"_G.guarded_test_value = 99", "session_id":"elicitation-test"
             }}
         }),
     );
@@ -265,7 +289,7 @@ fn guarded_tool_requires_elicitation_before_execution_and_honors_the_decision() 
         json!({
             "jsonrpc":"2.0", "id":200, "method":"tools/call",
             "params":{"name":"runLuaScript","arguments":{
-                "code":"return _G.retained_value",
+                "script":"return _G.retained_value",
                 "session_id":"retained-0"
             }}
         }),
@@ -283,7 +307,7 @@ fn guarded_tool_requires_elicitation_before_execution_and_honors_the_decision() 
         json!({
             "jsonrpc":"2.0", "id":3, "method":"tools/call",
             "params":{"name":"runLuaScript","arguments":{
-                "code":"return _G.guarded_test_value",
+                "script":"return _G.guarded_test_value",
                 "session_id":"elicitation-test"
             }}
         }),
@@ -297,7 +321,7 @@ fn guarded_tool_requires_elicitation_before_execution_and_honors_the_decision() 
             line(json!({
                 "jsonrpc":"2.0", "id":4, "method":"tools/call",
                 "params":{"name":"runGuardedLuaScript","arguments":{
-                    "code":"_G.guarded_test_value = 42; return _G.guarded_test_value",
+                    "script":"_G.guarded_test_value = 42; return _G.guarded_test_value",
                     "session_id":"elicitation-test"
                 }}
             }))
@@ -345,7 +369,7 @@ fn guarded_tool_without_form_elicitation_capability_is_rejected_by_default() {
         line(json!({
             "jsonrpc":"2.0", "id":2, "method":"tools/call",
             "params":{"name":"runGuardedLuaScript","arguments":{
-                "code":"_G.fallback_mutation = 42; return _G.fallback_mutation",
+                "script":"_G.fallback_mutation = 42; return _G.fallback_mutation",
                 "session_id":"fallback-test"
             }}
         })),
@@ -380,7 +404,7 @@ fn guarded_tool_without_form_elicitation_can_delegate_to_the_harness() {
         line(json!({
             "jsonrpc":"2.0", "id":2, "method":"tools/call",
             "params":{"name":"runGuardedLuaScript","arguments":{
-                "code":"_G.delegated_mutation = 42; return _G.delegated_mutation",
+                "script":"_G.delegated_mutation = 42; return _G.delegated_mutation",
                 "session_id":"delegated-test"
             }}
         })),
@@ -416,7 +440,7 @@ fn saved_mcp_snippets_capture_the_public_session_environment() {
     let saved = exchange(
         &mut stdin,
         &mut stdout,
-        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"runGuardedLuaScript","arguments":{"code":"assert(snippets.save({namespace='probe',name='environment',code='function() return os.getenv == nil and sys == nil and os.date(\"!%Y\", 0) == \"1970\" end'})); return probe.environment()","session_id":"snippet-environment"}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"runGuardedLuaScript","arguments":{"script":"assert(snippets.save({namespace='probe',name='environment',code='function() return os.getenv == nil and sys == nil and os.date(\"!%Y\", 0) == \"1970\" end'})); return probe.environment()","session_id":"snippet-environment"}}}),
     );
     let saved_payload: Value =
         serde_json::from_str(saved["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
@@ -425,7 +449,7 @@ fn saved_mcp_snippets_capture_the_public_session_environment() {
     let called = exchange(
         &mut stdin,
         &mut stdout,
-        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"runLuaScript","arguments":{"code":"return probe.environment()","session_id":"snippet-environment"}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"runLuaScript","arguments":{"script":"return probe.environment()","session_id":"snippet-environment"}}}),
     );
     let called_payload: Value =
         serde_json::from_str(called["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
@@ -441,7 +465,7 @@ fn mcp_hides_raw_calls_from_session_code() {
         line(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}})),
         line(json!({
             "jsonrpc":"2.0", "id":2, "method":"tools/call",
-            "params":{"name":"runLuaScript","arguments":{"code":"return sys == nil"}}
+            "params":{"name":"runLuaScript","arguments":{"script":"return sys == nil"}}
         })),
     ].concat();
     Command::cargo_bin(env!("CARGO_PKG_NAME"))
@@ -460,7 +484,7 @@ fn read_only_mcp_enforces_vfs_exposure_policy() {
         line(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}})),
         line(json!({
             "jsonrpc":"2.0", "id":2, "method":"tools/call",
-            "params":{"name":"runLuaScript","arguments":{"code":r#"
+            "params":{"name":"runLuaScript","arguments":{"script":r#"
                 assert(vfs.mkdirp('reports/nested'))
                 assert(vfs.stat('reports/nested').is_dir)
                 local path = 'reports/nested/proof.txt'
@@ -504,7 +528,7 @@ fn mcp_preserves_printed_output_when_lua_fails() {
         line(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}})),
         line(json!({
             "jsonrpc":"2.0", "id":2, "method":"tools/call",
-            "params":{"name":"runLuaScript","arguments":{"code":"print('before failure'); error('boom')","session_id":"failure-output"}}
+            "params":{"name":"runLuaScript","arguments":{"script":"print('before failure'); error('boom')","session_id":"failure-output"}}
         })),
     ]
     .concat();
@@ -549,7 +573,7 @@ fn cancelled_replacement_preserves_the_old_session() {
     let call = |id, session_id: &str, code: &str| {
         json!({
             "jsonrpc":"2.0", "id":id, "method":"tools/call",
-            "params":{"name":"runLuaScript","arguments":{"session_id":session_id,"code":code}}
+            "params":{"name":"runLuaScript","arguments":{"session_id":session_id,"script":code}}
         })
     };
     let payload = |response: Value| -> Value {
@@ -671,8 +695,8 @@ end
     stdin
         .write_all(
             [
-                line(json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"runLuaScript","arguments":{"code":"return demo.pause()","session_id":"parallel-a"}}})),
-                line(json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"runLuaScript","arguments":{"code":"return demo.pause()","session_id":"parallel-b"}}})),
+                line(json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"runLuaScript","arguments":{"script":"return demo.pause()","session_id":"parallel-a"}}})),
+                line(json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"runLuaScript","arguments":{"script":"return demo.pause()","session_id":"parallel-b"}}})),
             ]
             .concat()
             .as_bytes(),
@@ -688,12 +712,12 @@ end
     // Admission sequence, rather than JSON-RPC IDs, defines FIFO. Give the
     // first request a turn through the transport before admitting the second.
     stdin
-        .write_all(line(json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"runLuaScript","arguments":{"code":"demo.pause(); ordered = 42; return ordered","session_id":"fifo"}}})).as_bytes())
+        .write_all(line(json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"runLuaScript","arguments":{"script":"demo.pause(); ordered = 42; return ordered","session_id":"fifo"}}})).as_bytes())
         .unwrap();
     stdin.flush().unwrap();
     std::thread::sleep(Duration::from_millis(20));
     stdin
-        .write_all(line(json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"runLuaScript","arguments":{"code":"return ordered","session_id":"fifo"}}})).as_bytes())
+        .write_all(line(json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"runLuaScript","arguments":{"script":"return ordered","session_id":"fifo"}}})).as_bytes())
         .unwrap();
     stdin.flush().unwrap();
     let mut payloads = std::collections::HashMap::new();
@@ -732,7 +756,7 @@ fn cli_ingest_targets_an_existing_mcp_session() {
     exchange(
         &mut stdin,
         &mut stdout,
-        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"runLuaScript","arguments":{"code":"return true","session_id":"ingest-session"}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"runLuaScript","arguments":{"script":"return true","session_id":"ingest-session"}}}),
     );
 
     let output = Command::cargo_bin(env!("CARGO_PKG_NAME"))
@@ -759,7 +783,7 @@ fn cli_ingest_targets_an_existing_mcp_session() {
     let response = exchange(
         &mut stdin,
         &mut stdout,
-        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"runLuaScript","arguments":{"code":format!("return ingest.get('{token}')"),"session_id":"ingest-session"}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"runLuaScript","arguments":{"script":format!("return ingest.get('{token}')"),"session_id":"ingest-session"}}}),
     );
     let payload: Value =
         serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap()).unwrap();

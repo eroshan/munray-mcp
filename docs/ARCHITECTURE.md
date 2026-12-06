@@ -201,7 +201,7 @@ It exposes two tools:
 
 Both accept:
 
-- required non-empty `code`;
+- required non-empty `script`;
 - optional `session_id`; and
 - optional `timeout_ms`, clamped to 100–600,000 ms with a 60,000 ms default.
 
@@ -244,7 +244,7 @@ Normal tool execution returns a text content item containing pretty-printed JSON
 }
 ```
 
-An uncaught execution failure is encoded in the stable `error` envelope (`code`, `message`, `recoverable`, and `context`) while the tool call retains its response payload. Empty code and pre-execution/logging failures return an MCP tool error.
+An uncaught execution failure is encoded in the stable `error` envelope (`code`, `message`, `recoverable`, and `context`) while the tool call retains its response payload. Empty scripts and pre-execution/logging failures return an MCP tool error.
 
 ## 9. Lua execution, deadlines, and value conversion
 

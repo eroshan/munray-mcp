@@ -447,7 +447,7 @@ fn imports_paginated_tools_and_refreshes_schema_without_changing_policy() {
         json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
         json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{
             "name":"runGuardedLuaScript","arguments":{
-                "code":"local result, err = remote.play({room='Office'}); assert(result, err and err.message); return result.structuredContent.tool"
+                "script":"local result, err = remote.play({room='Office'}); assert(result, err and err.message); return result.structuredContent.tool"
             }
         }}),
     ] {

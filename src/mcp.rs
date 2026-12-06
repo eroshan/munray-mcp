@@ -26,8 +26,8 @@ use crate::runtime::{ExecutionMode, LuaRuntime};
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ScriptRequest {
-    /// Lua code to execute.
-    code: String,
+    /// Lua script to execute.
+    script: String,
     /// Optional session identifier for persistent global state.
     session_id: Option<String>,
     /// Optional execution timeout in milliseconds (clamped to 100ms–10min).
@@ -40,19 +40,19 @@ fn guarded_confirmation_message(request: &ScriptRequest) -> String {
         .as_deref()
         .map(|id| id.chars().take(8).collect::<String>())
         .unwrap_or_else(|| "(new session)".to_owned());
-    let trimmed = request.code.trim();
+    let trimmed = request.script.trim();
     let mut preview = trimmed.chars().take(240).collect::<String>();
     if trimmed.chars().count() > 240 {
         preview.push_str("... (truncated)");
     }
-    format!("Guarded Lua execution requested.\n\nSession: {session}\nCode preview:\n{preview}")
+    format!("Guarded Lua execution requested.\n\nSession: {session}\nScript preview:\n{preview}")
 }
 
 fn guarded_confirmation_schema() -> Result<ElicitationSchema, String> {
     let choices = vec!["Approve".to_owned(), "Reject".to_owned()];
     let decision = EnumSchema::builder(choices.clone())
         .title("Approve guarded operation?")
-        .description("Select Approve to execute the guarded code, or Reject to cancel")
+        .description("Select Approve to execute the guarded script, or Reject to cancel")
         .enum_titles(choices)
         .map_err(|error| error.to_string())?
         .build();
@@ -252,15 +252,15 @@ struct QueuedRequest {
 
 #[derive(Debug)]
 enum RequestError {
-    EmptyCode,
+    EmptyScript,
     Closed { id: String, reason: CloseReason },
 }
 
 impl RequestError {
     fn response(self) -> Result<String, String> {
         match self {
-            Self::EmptyCode => {
-                Err("'code' parameter is required and must be a non-empty string".into())
+            Self::EmptyScript => {
+                Err("'script' parameter is required and must be a non-empty string".into())
             }
             Self::Closed { id, reason } => session_error(
                 &id,
@@ -493,8 +493,8 @@ impl McpServer {
     }
 
     fn prepare_request(&self, request: ScriptRequest) -> Result<QueuedRequest, RequestError> {
-        if request.code.is_empty() {
-            return Err(RequestError::EmptyCode);
+        if request.script.is_empty() {
+            return Err(RequestError::EmptyScript);
         }
         let session_id = request
             .session_id
@@ -590,7 +590,7 @@ impl McpServer {
                     return request_cancelled(session_id);
                 }
                 let execution =
-                    runtime.execute_with_timeout(&request.code, mode, "<mcp>", Some(timeout));
+                    runtime.execute_with_timeout(&request.script, mode, "<mcp>", Some(timeout));
                 (execution, runtime.captured_output())
             };
             *session.last_used.lock() = Instant::now();
@@ -609,7 +609,7 @@ impl McpServer {
                         ExecutionMode::ReadOnly => "readonly",
                         ExecutionMode::Guarded => "guarded",
                     }.into(),
-                    code: request.code,
+                    code: request.script,
                     output: output.clone(),
                     result: result.clone(),
                     error: error_message.clone(),
@@ -855,7 +855,7 @@ mod tests {
     fn request(server: &McpServer, id: &str, code: &str) -> QueuedRequest {
         server
             .prepare_request(ScriptRequest {
-                code: code.into(),
+                script: code.into(),
                 session_id: Some(id.into()),
                 timeout_ms: Some(100),
             })
@@ -896,7 +896,7 @@ mod tests {
 
     fn closed(server: &McpServer, id: &str) -> Value {
         let response = match server.prepare_request(ScriptRequest {
-            code: "error('should not run')".into(),
+            script: "error('should not run')".into(),
             session_id: Some(id.into()),
             timeout_ms: None,
         }) {

@@ -56,7 +56,8 @@ metrics, and expiring KV values are durable and shared by runtimes using the
 same store path.
 
 The MCP tools are `runLuaScript` (read-only) and
-`runGuardedLuaScript` (guarded). Supplying the same `session_id` keeps
+`runGuardedLuaScript` (guarded). Both take the Lua source in the required
+`script` argument. Supplying the same `session_id` keeps
 Lua globals alive across calls. Guarded calls require MCP Form elicitation by
 default. For a harness without elicitation support, start the server with
 `munray mcp --delegate-guarded-approval-to-harness` only when that harness
