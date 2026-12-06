@@ -202,18 +202,20 @@ It exposes two tools:
 Both accept:
 
 - required non-empty `script`;
-- optional `session_id`; and
+- optional `sid`; and
 - optional `timeout_ms`, clamped to 100–600,000 ms with a 60,000 ms default.
 
 ### 8.2 Session creation and reuse
 
-The server reserves FIFO order for a session ID under the session registry lock. The request at the head of the queue obtains capacity, then constructs the runtime and loads service packs in `spawn_blocking` outside the registry lock. For a guarded call, admission follows approval. A missing `session_id` causes the server to generate a UUID, which is returned in the tool payload for reuse.
+The server reserves FIFO order for a session ID under the session registry lock. The request at the head of the queue obtains capacity, then constructs the runtime and loads service packs in `spawn_blocking` outside the registry lock. For a guarded call, admission follows approval.
+
+When a call omits `sid`, the server appends an increasing decimal number to the three-character Nano ID prefix chosen at startup, for example `K7_0`. Under the same lock, it skips IDs found in the active, pending, or closed session tables and returns the assigned ID as `sid` in the tool payload. Clients can reuse that string on subsequent calls or supply their own session ID. An unknown ID starts a fresh session with that ID, including after a server restart.
 
 The runtime stores the MCP process ID in `__runtime.server_id`, which `ctx_init()` exposes for ingest workflows.
 
 Sessions become eligible to expire after 30 minutes of inactivity. The server checks expiration when handling a session request. At the limit of 64 runtime slots, Munray can prepare one replacement outside the active registry. It evicts the least recently used eligible session when the replacement is ready to publish. A session is eligible once its runtime is ready, it has no queued or executing calls, and all its background tasks have finished with their results retrieved or expired. Requests waiting for capacity account for the next known expiration of idle sessions or result protection. The wait uses the request's `timeout_ms` and returns `SESSION_BUSY` on timeout. Lua execution has its own budget of the same duration.
 
-The server records each retired session ID and its removal reason in memory. Calls supplying a retired ID return `SESSION_CLOSED` before execution. The error context contains `idle_timeout` or `capacity_limit` as the reason. Omit `session_id` to start a new session.
+The server records each retired session ID and its removal reason in memory. Calls supplying a retired ID return `SESSION_CLOSED` before execution. The error context contains `idle_timeout` or `capacity_limit` as the reason. Omit `sid` to start a new session.
 
 ### 8.3 Same-session ordering
 
@@ -237,7 +239,7 @@ Normal tool execution returns a text content item containing pretty-printed JSON
 
 ```json
 {
-  "session_id": "...",
+  "sid": "...",
   "output": "captured print output",
   "result": null,
   "error": null

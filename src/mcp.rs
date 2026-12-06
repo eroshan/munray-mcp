@@ -28,7 +28,9 @@ use crate::runtime::{ExecutionMode, LuaRuntime};
 pub struct ScriptRequest {
     /// Lua script to execute.
     script: String,
-    /// Optional session identifier for persistent global state.
+    /// Lua session ID. Reuse the returned sid to keep Lua state across calls,
+    /// or omit it to start a new session.
+    #[serde(rename = "sid")]
     session_id: Option<String>,
     /// Optional execution timeout in milliseconds (clamped to 100ms–10min).
     timeout_ms: Option<u64>,
@@ -77,14 +79,25 @@ pub struct McpServer {
     delegate_guarded_approval_to_harness: bool,
 }
 
-#[derive(Default)]
 struct SessionRegistry {
+    id_prefix: String,
     tables: Mutex<SessionTables>,
     capacity_changed: Notify,
 }
 
+impl Default for SessionRegistry {
+    fn default() -> Self {
+        Self {
+            id_prefix: nanoid::nanoid!(3),
+            tables: Mutex::default(),
+            capacity_changed: Notify::new(),
+        }
+    }
+}
+
 #[derive(Default)]
 struct SessionTables {
+    next_session_number: u64,
     active: HashMap<String, Arc<Session>>,
     // Reserve FIFO order for new IDs before they acquire capacity or approval.
     pending: HashMap<String, Arc<Session>>,
@@ -254,6 +267,7 @@ struct QueuedRequest {
 enum RequestError {
     EmptyScript,
     Closed { id: String, reason: CloseReason },
+    SessionIdsExhausted,
 }
 
 impl RequestError {
@@ -265,10 +279,11 @@ impl RequestError {
             Self::Closed { id, reason } => session_error(
                 &id,
                 "SESSION_CLOSED",
-                "Start a new session without session_id.",
+                "Start a new session without sid.",
                 false,
                 json!({"reason": reason.as_str()}),
             ),
+            Self::SessionIdsExhausted => Err("Session ID counter exhausted".into()),
         }
     }
 }
@@ -281,7 +296,7 @@ fn session_error(
     context: Value,
 ) -> Result<String, String> {
     serde_json::to_string_pretty(&json!({
-        "session_id": id,
+        "sid": id,
         "output": "",
         "result": Value::Null,
         "error": {"code": code, "message": message, "recoverable": recoverable, "context": context},
@@ -484,26 +499,28 @@ impl McpServer {
     }
 
     fn reject_guarded(&self, session_id: &str, status: &str) -> Result<String, String> {
-        serde_json::to_string_pretty(&json!({"session_id":session_id,"output":"","result":Value::Null,"error":{"code":"REJECTED_BY_GUARD","message":format!("guarded operation {status} by user"),"recoverable":false},"confirmation":{"status":status,"mode":"guarded"}})).map_err(|error| error.to_string())
+        serde_json::to_string_pretty(&json!({"sid":session_id,"output":"","result":Value::Null,"error":{"code":"REJECTED_BY_GUARD","message":format!("guarded operation {status} by user"),"recoverable":false},"confirmation":{"status":status,"mode":"guarded"}})).map_err(|error| error.to_string())
     }
 
     fn reject_guarded_unavailable(&self, session_id: &str) -> Result<String, String> {
         const MESSAGE: &str = "runGuardedLuaScript requires MCP Form elicitation, but this client does not support it. Guarded execution is disabled. To delegate approval to your MCP harness, restart the server with `munray mcp --delegate-guarded-approval-to-harness`. Enable this only when the harness independently confirms or restricts every runGuardedLuaScript call; the harness is responsible for that configuration.";
-        serde_json::to_string_pretty(&json!({"session_id":session_id,"output":"","result":Value::Null,"error":{"code":"ELICITATION_UNAVAILABLE","message":MESSAGE,"recoverable":false},"confirmation":{"status":"elicitation_unavailable","mode":"guarded"}})).map_err(|error| error.to_string())
+        serde_json::to_string_pretty(&json!({"sid":session_id,"output":"","result":Value::Null,"error":{"code":"ELICITATION_UNAVAILABLE","message":MESSAGE,"recoverable":false},"confirmation":{"status":"elicitation_unavailable","mode":"guarded"}})).map_err(|error| error.to_string())
     }
 
     fn prepare_request(&self, request: ScriptRequest) -> Result<QueuedRequest, RequestError> {
         if request.script.is_empty() {
             return Err(RequestError::EmptyScript);
         }
-        let session_id = request
-            .session_id
-            .clone()
-            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         // Drop retired runtimes after releasing the session registry lock.
         let mut retired = Vec::new();
         let mut tables = self.sessions.tables.lock();
         self.expire(&mut tables, &mut retired);
+        let session_id = match &request.session_id {
+            Some(id) => id.clone(),
+            None => tables
+                .allocate_id(&self.sessions.id_prefix)
+                .ok_or(RequestError::SessionIdsExhausted)?,
+        };
         if let Some(&reason) = tables.closed.get(&session_id) {
             return Err(RequestError::Closed {
                 id: session_id,
@@ -617,7 +634,7 @@ impl McpServer {
                 }).map_err(|error| format!("execution completed but logging failed: {error}"))?;
             }
             serde_json::to_string_pretty(
-                &json!({"session_id":session_id,"output":output,"result":result,"error":error}),
+                &json!({"sid":session_id,"output":output,"result":result,"error":error}),
             )
             .map_err(|error| error.to_string())
         })
@@ -769,6 +786,19 @@ impl McpServer {
 }
 
 impl SessionTables {
+    fn allocate_id(&mut self, prefix: &str) -> Option<String> {
+        loop {
+            let id = format!("{prefix}{}", self.next_session_number);
+            self.next_session_number = self.next_session_number.checked_add(1)?;
+            if !self.active.contains_key(&id)
+                && !self.pending.contains_key(&id)
+                && !self.closed.contains_key(&id)
+            {
+                return Some(id);
+            }
+        }
+    }
+
     fn activate(&mut self, id: &str) {
         let pending = self
             .pending
@@ -875,6 +905,7 @@ mod tests {
     }
 
     async fn cancel_waiting_request(server: &McpServer, queued: QueuedRequest) {
+        let session_id = queued.permit.session.id.clone();
         let cancellation = CancellationToken::new();
         let waiting = server.execute(queued, ExecutionMode::ReadOnly, cancellation.clone());
         tokio::pin!(waiting);
@@ -888,10 +919,9 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(
-            serde_json::from_str::<Value>(&output).unwrap()["error"]["code"],
-            "REQUEST_CANCELLED"
-        );
+        let payload: Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(payload["sid"], session_id);
+        assert_eq!(payload["error"]["code"], "REQUEST_CANCELLED");
     }
 
     fn closed(server: &McpServer, id: &str) -> Value {
@@ -903,7 +933,9 @@ mod tests {
             Ok(_) => panic!("closed ID was accepted"),
             Err(error) => error.response().unwrap(),
         };
-        serde_json::from_str(&response).unwrap()
+        let payload: Value = serde_json::from_str(&response).unwrap();
+        assert_eq!(payload["sid"], id);
+        payload
     }
 
     fn hold_build_slots(server: &McpServer, count: usize) -> Vec<QueuedRequest> {
@@ -917,6 +949,51 @@ mod tests {
                 queued
             })
             .collect()
+    }
+
+    #[tokio::test]
+    async fn generated_session_id_skips_used_ids_and_can_be_reused() {
+        let server = McpServer::new(None).unwrap();
+        let prefix = &server.sessions.id_prefix;
+        assert_eq!(prefix.len(), 3);
+        assert!(
+            prefix
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        );
+
+        let _pending = request(&server, &format!("{prefix}0"), "return true");
+        let active_id = format!("{prefix}1");
+        assert!(run(&server, &active_id, "answer = 99").await["error"].is_null());
+        server
+            .sessions
+            .tables
+            .lock()
+            .closed
+            .insert(format!("{prefix}2"), CloseReason::IdleTimeout);
+
+        let cloned_server = server.clone();
+        let queued = cloned_server
+            .prepare_request(ScriptRequest {
+                script: "assert(answer == nil); answer = 41".into(),
+                session_id: None,
+                timeout_ms: None,
+            })
+            .unwrap();
+        let response = cloned_server
+            .execute(queued, ExecutionMode::ReadOnly, CancellationToken::new())
+            .await
+            .unwrap();
+        let payload: Value = serde_json::from_str(&response).unwrap();
+        assert!(payload["error"].is_null());
+        let id = payload["sid"].as_str().unwrap();
+        assert_eq!(id, format!("{prefix}3"));
+
+        assert_eq!(run(&server, id, "return answer + 1").await["result"], 42);
+        assert_eq!(
+            run(&server, &active_id, "return answer").await["result"],
+            99
+        );
     }
 
     #[tokio::test]

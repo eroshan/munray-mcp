@@ -57,15 +57,15 @@ same store path.
 
 The MCP tools are `runLuaScript` (read-only) and
 `runGuardedLuaScript` (guarded). Both take the Lua source in the required
-`script` argument. Supplying the same `session_id` keeps
-Lua globals alive across calls. Guarded calls require MCP Form elicitation by
+`script` argument. Reuse the returned `sid` to keep Lua globals alive across
+calls. Guarded calls require MCP Form elicitation by
 default. For a harness without elicitation support, start the server with
 `munray mcp --delegate-guarded-approval-to-harness` only when that harness
 independently confirms or restricts every guarded tool call.
 Idle sessions can expire after 30 minutes. At capacity, Munray evicts the least
 recently used session that has no pending calls, running tasks, or uncollected
 task results. A call to an evicted session returns `SESSION_CLOSED`. Omit
-`session_id` to start a new session. Independent sessions execute in parallel,
+`sid` to start a new session. Independent sessions execute in parallel,
 and calls reusing one session are processed FIFO.
 
 The runtime includes schema discovery, CLI/HTTP/GraphQL transports,
