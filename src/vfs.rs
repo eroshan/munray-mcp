@@ -411,7 +411,10 @@ fn zip_to_text(
         if entry.is_dir() {
             continue;
         }
-        let name = entry.name().to_owned();
+        let name = entry
+            .name()
+            .map_err(|error| format!("ZIP_INVALID_ENTRY: invalid entry name: {error}"))?
+            .into_owned();
         let entry_path = Path::new(&name);
         if entry_path.is_absolute()
             || entry_path.components().any(|part| {

@@ -509,7 +509,7 @@ impl LuaRuntime {
                 let table = lua.create_table()?;
                 let metatable = lua.create_table()?;
                 metatable.set("__mcp_json_array", true)?;
-                table.set_metatable(Some(metatable));
+                table.set_metatable(Some(metatable))?;
                 Ok(table)
             })?,
         )?;
@@ -518,7 +518,7 @@ impl LuaRuntime {
             self.lua.create_function(|lua, table: mlua::Table| {
                 let metatable = table.metatable().unwrap_or(lua.create_table()?);
                 metatable.set("__mcp_json_array", true)?;
-                table.set_metatable(Some(metatable));
+                table.set_metatable(Some(metatable))?;
                 Ok(table)
             })?,
         )?;
@@ -794,17 +794,17 @@ impl LuaRuntime {
                     {
                         record_metric(&metrics_for_call, &operation_for_call, "err");
                     }
-                    if registered_for_call.iterator {
-                        if let Some(Value::Function(iterator_fn)) = values.front().cloned() {
-                            let iterator_auth = Arc::clone(&auth_for_call);
-                            let iterator_wrapper =
-                                lua.create_function(move |_, iterator_args: MultiValue| {
-                                    let _scope = RawScope::enter(Arc::clone(&iterator_auth));
-                                    iterator_fn.call::<MultiValue>(iterator_args)
-                                })?;
-                            *values.front_mut().expect("iterator result is present") =
-                                Value::Function(iterator_wrapper);
-                        }
+                    if registered_for_call.iterator
+                        && let Some(Value::Function(iterator_fn)) = values.front().cloned()
+                    {
+                        let iterator_auth = Arc::clone(&auth_for_call);
+                        let iterator_wrapper =
+                            lua.create_function(move |_, iterator_args: MultiValue| {
+                                let _scope = RawScope::enter(Arc::clone(&iterator_auth));
+                                iterator_fn.call::<MultiValue>(iterator_args)
+                            })?;
+                        *values.front_mut().expect("iterator result is present") =
+                            Value::Function(iterator_wrapper);
                     }
                     Ok(values)
                 })?;
@@ -973,7 +973,7 @@ impl LuaRuntime {
                     }
                     Ok(VmState::Continue)
                 },
-            );
+            )?;
         }
         let _deadline = crate::deadline::enter(timeout);
         let mut chunk = self.lua.load(code).set_name(chunk_name);
@@ -1066,16 +1066,16 @@ impl LuaRuntime {
 
         if let Ok(schema) = table.get::<mlua::Table>("__schema") {
             let namespace = schema.get::<Option<String>>("namespace")?;
-            if let Some(namespace) = namespace.filter(|namespace| !namespace.starts_with("__")) {
-                if let Ok(functions) = schema.get::<mlua::Table>("functions") {
-                    for descriptor in functions.sequence_values::<mlua::Table>() {
-                        let descriptor = descriptor?;
-                        let name = descriptor.get::<Option<String>>("name")?;
-                        if let Some(name) = name.filter(|name| !name.is_empty()) {
-                            // Match wrapper registration: paths are derived rather than
-                            // accepted from mutable service schema metadata.
-                            out.push(format!("{namespace}.{name}"));
-                        }
+            if let Some(namespace) = namespace.filter(|namespace| !namespace.starts_with("__"))
+                && let Ok(functions) = schema.get::<mlua::Table>("functions")
+            {
+                for descriptor in functions.sequence_values::<mlua::Table>() {
+                    let descriptor = descriptor?;
+                    let name = descriptor.get::<Option<String>>("name")?;
+                    if let Some(name) = name.filter(|name| !name.is_empty()) {
+                        // Match wrapper registration: paths are derived rather than
+                        // accepted from mutable service schema metadata.
+                        out.push(format!("{namespace}.{name}"));
                     }
                 }
             }
@@ -1524,7 +1524,7 @@ pub(crate) fn json_value_to_lua(lua: &Lua, value: &JsonValue) -> mlua::Result<Va
 fn mark_json_array_table(lua: &Lua, table: &mlua::Table) -> mlua::Result<()> {
     let metatable = table.metatable().unwrap_or(lua.create_table()?);
     metatable.raw_set("__mcp_json_array", true)?;
-    table.set_metatable(Some(metatable));
+    table.set_metatable(Some(metatable))?;
     Ok(())
 }
 

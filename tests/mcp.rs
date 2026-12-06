@@ -20,6 +20,64 @@ fn exchange(stdin: &mut ChildStdin, stdout: &mut BufReader<ChildStdout>, value: 
     serde_json::from_str(&response).unwrap()
 }
 
+fn discover_then_initialize(params: Value) -> Value {
+    let mut child = ProcessCommand::new(cargo_bin(env!("CARGO_PKG_NAME")))
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    let discovery = exchange(
+        &mut stdin,
+        &mut stdout,
+        json!({"jsonrpc":"2.0","id":0,"method":"server/discover","params":params}),
+    );
+    assert_eq!(discovery["id"], 0);
+
+    let initialized = exchange(
+        &mut stdin,
+        &mut stdout,
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}),
+    );
+    assert_eq!(initialized["result"]["protocolVersion"], "2025-11-25");
+    stdin
+        .write_all(line(json!({"jsonrpc":"2.0","method":"notifications/initialized"})).as_bytes())
+        .unwrap();
+    let listed = exchange(
+        &mut stdin,
+        &mut stdout,
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+    );
+    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 2);
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+    discovery
+}
+
+#[test]
+fn mcp_accepts_initialize_after_discovery_without_metadata() {
+    let discovery = discover_then_initialize(json!({}));
+    assert_eq!(discovery["error"]["code"], -32602, "{discovery}");
+}
+
+#[test]
+fn mcp_accepts_initialize_after_successful_discovery() {
+    let discovery = discover_then_initialize(json!({
+        "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientInfo": {"name": "test", "version": "1"},
+            "io.modelcontextprotocol/clientCapabilities": {}
+        }
+    }));
+    let versions = discovery["result"]["supportedVersions"]
+        .as_array()
+        .unwrap_or_else(|| panic!("expected successful discovery: {discovery}"));
+    assert!(versions.contains(&json!("2026-07-28")), "{discovery}");
+}
+
 #[test]
 fn mcp_initializes_lists_tools_and_reuses_session_state() {
     let mut child = ProcessCommand::new(cargo_bin(env!("CARGO_PKG_NAME")))

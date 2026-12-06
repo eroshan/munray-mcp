@@ -188,6 +188,9 @@ The runtime loader, `svc list`, and bulk `svc bootstrap --update` use the same d
 ### 8.1 Initialization and tools
 
 The server uses `rmcp` with stdio transport and advertises tool support. Server name/version come from Cargo compile-time metadata.
+Before initialization, `rmcp` answers `server/discover` and keeps the transport
+open for a subsequent `initialize`. A discovery request missing the required
+protocol metadata receives a JSON-RPC error.
 
 It exposes two tools:
 
@@ -488,7 +491,7 @@ Uncaught Lua/embedding errors are normalized at the MCP boundary into `EXECUTION
 
 ## 14. Current limits and verification
 
-`rust-toolchain.toml` pins Rust 1.99.0 with rustfmt and Clippy for development and CI. Local `cargo`/`rustc` commands must use rustup shims (not a standalone compiler earlier in `PATH`) to honor this pin. Both the CI test job and release-build matrix run `rustup show` after checkout to install/select that toolchain; release builds then add their matrix target. Update the pin explicitly when upgrading Rust so local and CI lint rules stay aligned.
+`rust-toolchain.toml` pins Rust 1.100.1 with rustfmt and Clippy for development and CI. `Cargo.toml` declares Rust 1.100 so Cargo resolves dependencies for the same compiler version. Local `cargo`/`rustc` commands must use rustup shims (not a standalone compiler earlier in `PATH`) to honor this pin. Both the CI test job and release-build matrix run `rustup show` after checkout to install/select that toolchain; release builds then add their matrix target. Update the pin explicitly when upgrading Rust so local and CI lint rules stay aligned.
 
 | Resource/behavior | Current value |
 | --- | --- |

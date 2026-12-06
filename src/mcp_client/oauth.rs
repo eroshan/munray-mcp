@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::{
     env,
+    fmt::Write as _,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     pin::Pin,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -178,7 +179,10 @@ impl Auth {
             secret(name)?;
         }
         let key_data = serde_json::to_vec(&(&self.endpoint.as_str(), &self.settings))?;
-        let key = format!("{}-{:x}", self.integration, Sha256::digest(key_data));
+        let mut key = format!("{}-", self.integration);
+        for byte in Sha256::digest(key_data) {
+            write!(&mut key, "{byte:02x}").expect("writing to a String cannot fail");
+        }
         let store = credential_store::open(&key).await?;
         let mut session = store.load()?;
         let challenged = rejection.is_some();

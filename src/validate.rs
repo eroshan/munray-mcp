@@ -103,10 +103,10 @@ fn metadata_warnings(
     let mut out = Vec::new();
     for pack in packs {
         let name = &pack.name;
-        if let Some(v) = runtime.global_field_json(name, "__intro")? {
-            if !v.is_string() {
-                out.push(format!("{name}: __intro must be a string"));
-            }
+        if let Some(v) = runtime.global_field_json(name, "__intro")?
+            && !v.is_string()
+        {
+            out.push(format!("{name}: __intro must be a string"));
         }
         let mut allowed = Vec::new();
         if let Some(v) = runtime.global_field_json(name, "__allowed_cli_commands")? {
@@ -486,24 +486,24 @@ fn semantic(
             "declared namespace does not match discovered path",
         ));
     }
-    if s.get("service").and_then(Value::as_str) == Some(ns) {
-        if let Some(resources) = s.get("resources").and_then(Value::as_array) {
-            for r in resources {
-                if let Some(r) = r.as_str() {
-                    if !r.starts_with(&format!("{ns}.")) {
-                        issues.push(Issue::new(
-                            ns,
-                            "/",
-                            format!("resource `{r}` must begin with `{ns}.`"),
-                        ));
-                    }
-                    if !schemas.contains_key(r) {
-                        issues.push(Issue::new(
-                            ns,
-                            "/",
-                            format!("resource `{r}` is not a discovered schema"),
-                        ));
-                    }
+    if s.get("service").and_then(Value::as_str) == Some(ns)
+        && let Some(resources) = s.get("resources").and_then(Value::as_array)
+    {
+        for r in resources {
+            if let Some(r) = r.as_str() {
+                if !r.starts_with(&format!("{ns}.")) {
+                    issues.push(Issue::new(
+                        ns,
+                        "/",
+                        format!("resource `{r}` must begin with `{ns}.`"),
+                    ));
+                }
+                if !schemas.contains_key(r) {
+                    issues.push(Issue::new(
+                        ns,
+                        "/",
+                        format!("resource `{r}` is not a discovered schema"),
+                    ));
                 }
             }
         }

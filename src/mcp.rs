@@ -13,8 +13,8 @@ use rmcp::{
     ServerHandler,
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
     model::{
-        CreateElicitationRequestParams, ElicitationAction, ElicitationSchema, EnumSchema,
-        Implementation, ServerCapabilities, ServerInfo,
+        ElicitRequestParams, ElicitationAction, ElicitationSchema, EnumSchema, Implementation,
+        ServerCapabilities, ServerConfig,
     },
     service::{ElicitationMode, RequestContext, RoleServer},
     tool, tool_handler, tool_router,
@@ -311,7 +311,7 @@ impl McpServer {
         {
             let message = guarded_confirmation_message(&queued.request);
             let schema = guarded_confirmation_schema()?;
-            let params = CreateElicitationRequestParams::FormElicitationParams {
+            let params = ElicitRequestParams::FormElicitationParams {
                 meta: None,
                 message,
                 requested_schema: schema,
@@ -327,6 +327,7 @@ impl McpServer {
                         ElicitationAction::Accept => "rejected",
                         ElicitationAction::Decline => "declined",
                         ElicitationAction::Cancel => "cancelled",
+                        _ => "elicitation_failed",
                     };
                     return self.reject_guarded(queued.session_id, status);
                 }
@@ -553,8 +554,8 @@ impl McpServer {
 
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for McpServer {
-    fn get_info(&self) -> ServerInfo {
-        ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new(
                 env!("CARGO_PKG_NAME"),
                 env!("CARGO_PKG_VERSION"),

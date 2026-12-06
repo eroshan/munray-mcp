@@ -281,15 +281,15 @@ fn snippet_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Snippet> {
 }
 
 fn open_connection(path: Option<&Path>) -> Result<Connection> {
-    if let Some(path) = path {
-        if let Some(parent) = path.parent() {
-            let existed = parent.exists();
-            fs::create_dir_all(parent)?;
-            #[cfg(unix)]
-            if !existed {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
-            }
+    if let Some(path) = path
+        && let Some(parent) = path.parent()
+    {
+        let existed = parent.exists();
+        fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        if !existed {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
         }
     }
     let mut connection = match path {

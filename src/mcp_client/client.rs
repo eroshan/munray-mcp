@@ -8,7 +8,7 @@ use reqwest::{Client, StatusCode, Url, header};
 use rmcp::{
     RoleClient, ServiceExt,
     model::{
-        CallToolRequestParams, CallToolResult, ClientInfo, ClientJsonRpcMessage, Implementation,
+        CallToolRequestParams, CallToolResult, ClientConfig, ClientJsonRpcMessage, Implementation,
         JsonObject, PaginatedRequestParams, ProtocolVersion, ServerJsonRpcMessage, Tool,
     },
     service::{ClientInitializeError, RunningService, ServiceError},
@@ -26,7 +26,7 @@ use uuid::Uuid;
 const MAX_PAGES: usize = 1024;
 const MAX_TOOLS: usize = 10000;
 
-type Session = RunningService<RoleClient, ClientInfo>;
+type Session = RunningService<RoleClient, ClientConfig>;
 
 pub(super) async fn list(connection: &Connection, integration: Uuid) -> Result<Vec<Tool>> {
     let (mut session, auth) = connect(connection, integration).await?;
@@ -213,8 +213,9 @@ async fn connect_with_token(
     token: Option<String>,
 ) -> std::result::Result<Session, ConnectError> {
     let http = http_client().map_err(ConnectError::Failed)?;
-    let mut info = ClientInfo::default();
+    let mut info = ClientConfig::default();
     info.client_info = Implementation::new(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
+    info.protocol_version = ProtocolVersion::V_2025_11_25;
 
     let result = match transport {
         TransportKind::Http => {
